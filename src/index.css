@@ -1,0 +1,42 @@
+@import 'tailwindcss';
+
+@layer base {
+  body {
+    font-family:
+      system-ui,
+      -apple-system,
+      'Segoe UI',
+      Tahoma,
+      Arial,
+      sans-serif;
+  }
+}
+
+/* إعدادات الطباعة لطابعات الكاشير الحرارية 80mm */
+@media print {
+  @page {
+    size: 80mm auto;
+    margin: 0;
+  }
+
+  body * {
+    visibility: hidden !important;
+  }
+
+  #thermal-receipt-80mm,
+  #thermal-receipt-80mm * {
+    visibility: visible !important;
+  }
+
+  #thermal-receipt-80mm {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 76mm;
+    padding: 3mm 2mm;
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+}

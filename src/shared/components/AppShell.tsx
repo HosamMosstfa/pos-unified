@@ -1,0 +1,357 @@
+import { useState, type ReactNode, type FormEvent } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import {
+  ShoppingCart,
+  RotateCcw,
+  Package,
+  Warehouse,
+  Truck,
+  Users,
+  BarChart3,
+  Wifi,
+  WifiOff,
+  RefreshCw,
+  ShieldCheck,
+  LogIn,
+  LogOut,
+  X,
+  Search,
+  Settings,
+} from 'lucide-react';
+import { db } from '../../infrastructure/db/dexie';
+import { flushOutbox } from '../../infrastructure/sync/outboxService';
+import { useAuth } from '../../features/auth/auth-context';
+import { useSettings } from '../../features/settings/settings-context';
+import type { UserRole } from '../../core/types';
+
+export type ActiveTab =
+  | 'pos'
+  | 'returns'
+  | 'products'
+  | 'inventory'
+  | 'suppliers'
+  | 'customers'
+  | 'reports';
+
+interface AppShellProps {
+  activeTab: ActiveTab;
+  setActiveTab: (tab: ActiveTab) => void;
+  offlineSimulated: boolean;
+  setOfflineSimulated: (val: boolean) => void;
+  onOpenCommandPalette: () => void;
+  onOpenSettings: () => void;
+  children: ReactNode;
+}
+
+export function AppShell({
+  activeTab,
+  setActiveTab,
+  offlineSimulated,
+  setOfflineSimulated,
+  onOpenCommandPalette,
+  onOpenSettings,
+  children,
+}: AppShellProps) {
+  const {
+    storeName,
+    role,
+    setRole,
+    permissions,
+    isAuthenticated,
+    userEmail,
+    signInWithSupabase,
+    signOut,
+  } = useAuth();
+  const { settings } = useSettings();
+
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  const pendingOutboxCount = useLiveQuery(() => db.outbox.count(), [], 0);
+
+  const navItems: {
+    id: ActiveTab;
+    label: string;
+    shortcut?: string;
+    icon: ReactNode;
+    hidden?: boolean;
+  }[] = [
+    { id: 'pos', label: 'الكاشير', shortcut: 'F1', icon: <ShoppingCart className="w-5 h-5" /> },
+    {
+      id: 'returns',
+      label: 'المرتجعات والاستبدال',
+      shortcut: 'F3',
+      icon: <RotateCcw className="w-5 h-5" />,
+    },
+    {
+      id: 'products',
+      label: 'الأصناف والأسعار',
+      icon: <Package className="w-5 h-5" />,
+      hidden: !permissions.canViewCostAndPrices,
+    },
+    {
+      id: 'inventory',
+      label: 'المخزون والجرد',
+      icon: <Warehouse className="w-5 h-5" />,
+      hidden: !permissions.canManageStock,
+    },
+    {
+      id: 'suppliers',
+      label: 'الموردين والمشتريات',
+      shortcut: 'F10',
+      icon: <Truck className="w-5 h-5" />,
+      hidden: !permissions.canManageStock,
+    },
+    {
+      id: 'customers',
+      label: 'العملاء والآجل',
+      shortcut: 'F8',
+      icon: <Users className="w-5 h-5" />,
+    },
+    {
+      id: 'reports',
+      label: 'الورديات والتقارير',
+      shortcut: 'F9',
+      icon: <BarChart3 className="w-5 h-5" />,
+    },
+  ];
+
+  const isOffline = offlineSimulated || !navigator.onLine;
+  const displayStoreName = settings.customStoreName.trim() || storeName;
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const res = await signInWithSupabase(email, password);
+    if (res.error) {
+      setAuthError(res.error);
+    } else {
+      setLoginModalOpen(false);
+      setEmail('');
+      setPassword('');
+      void flushOutbox(offlineSimulated);
+    }
+  };
+
+  return (
+    <div
+      className={`min-h-screen flex flex-col bg-slate-50 text-slate-800 ${
+        settings.touchLargeMode ? 'text-base' : ''
+      }`}
+    >
+      <header className="bg-white border-b border-slate-200 px-4 py-3 sticky top-0 z-20">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-bold shadow-sm">
+              <ShoppingCart className="w-5 h-5" />
+            </div>
+            <div>
+              <h1 className="font-extrabold text-base text-slate-800">{displayStoreName}</h1>
+              <p className="text-xs text-slate-400">نقاط بيع سريعة • Offline-First</p>
+            </div>
+          </div>
+
+          {/* زر البحث الشامل والوصول السريع Ctrl+K */}
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            className="flex-1 max-w-xs hidden md:flex items-center justify-between px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200/80 text-slate-500 text-xs border border-slate-200 transition"
+          >
+            <span className="flex items-center gap-2">
+              <Search className="w-4 h-4 text-slate-400" />
+              بحث سريع عن عميل أو صنف أو شاشة...
+            </span>
+            <kbd className="px-1.5 py-0.5 bg-white rounded border border-slate-300 text-[10px] font-mono">
+              Ctrl+K
+            </kbd>
+          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1.5 bg-slate-100 px-3 py-1.5 rounded-xl text-xs">
+              <ShieldCheck className="w-4 h-4 text-slate-600" />
+              <select
+                value={role}
+                disabled={isAuthenticated}
+                onChange={(e) => {
+                  const nextRole = e.target.value as UserRole;
+                  setRole(nextRole);
+                  if (
+                    nextRole === 'cashier' &&
+                    (activeTab === 'products' ||
+                      activeTab === 'inventory' ||
+                      activeTab === 'suppliers')
+                  ) {
+                    setActiveTab('pos');
+                  }
+                }}
+                className="bg-transparent font-semibold text-slate-700 focus:outline-none"
+              >
+                <option value="owner">صاحب المحل (Owner)</option>
+                <option value="manager">مدير (Manager)</option>
+                <option value="cashier">كاشير (Cashier)</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void flushOutbox(offlineSimulated)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition ${
+                pendingOutboxCount === 0
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-amber-50 text-amber-800 border-amber-300'
+              }`}
+              title="اضغط للمزامنة اليدوية الآن"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${pendingOutboxCount > 0 ? 'animate-spin' : ''}`}
+              />
+              {pendingOutboxCount === 0 ? 'متزامن' : `معلق (${pendingOutboxCount})`}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !offlineSimulated;
+                setOfflineSimulated(next);
+                if (!next) void flushOutbox(false);
+              }}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 border ${
+                isOffline
+                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              {isOffline ? (
+                <WifiOff className="w-4 h-4" />
+              ) : (
+                <Wifi className="w-4 h-4 text-emerald-600" />
+              )}
+              {isOffline ? 'أوفلاين' : 'متصل'}
+            </button>
+
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
+              title="تخصيص المتجر والإعدادات"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+
+            {isAuthenticated ? (
+              <button
+                type="button"
+                onClick={() => void signOut()}
+                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 text-white flex items-center gap-1.5"
+                title={userEmail ?? ''}
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                خروج
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setLoginModalOpen(true)}
+                className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-900 text-white flex items-center gap-1.5"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                السحابة
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      <nav className="bg-white border-b border-slate-200 px-4 py-2 overflow-x-auto">
+        <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            {navItems
+              .filter((item) => !item.hidden)
+              .map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`px-4 py-2.5 rounded-xl text-sm font-bold flex items-center gap-2 whitespace-nowrap transition ${
+                      active
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                    {item.shortcut && (
+                      <span
+                        className={`text-[10px] px-1.5 py-0.5 rounded font-mono hidden sm:inline ${
+                          active ? 'bg-emerald-700 text-emerald-100' : 'bg-slate-200 text-slate-500'
+                        }`}
+                      >
+                        {item.shortcut}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenCommandPalette}
+            className="md:hidden p-2 rounded-xl bg-slate-100 text-slate-600"
+            aria-label="بحث سريع"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+        </div>
+      </nav>
+
+      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6">{children}</main>
+
+      {loginModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-bold text-slate-800">تسجيل الدخول السحابي (Supabase)</h3>
+              <button
+                type="button"
+                onClick={() => setLoginModalOpen(false)}
+                className="text-slate-400"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleLogin} className="space-y-3">
+              <input
+                type="email"
+                required
+                placeholder="البريد الإلكتروني"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-300 text-sm"
+              />
+              <input
+                type="password"
+                required
+                placeholder="كلمة المرور"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-300 text-sm"
+              />
+              {authError && <p className="text-xs text-rose-600">{authError}</p>}
+              <button
+                type="submit"
+                className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm rounded-xl"
+              >
+                دخول ومزامنة المتجر
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

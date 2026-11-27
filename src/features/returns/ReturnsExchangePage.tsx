@@ -1,4 +1,5 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useDeferredValue } from 'react';
+import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   RotateCcw,
@@ -18,6 +19,8 @@ import {
 import { db } from '../../infrastructure/db/dexie';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
 import { ReturnReceipt80mm } from '../../infrastructure/print/ReturnReceipt80mm';
+import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
+import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
 import { useSettings } from '../settings/settings-context';
 import type {
@@ -57,6 +60,7 @@ export function ReturnsExchangePage({
   const [exchangePaymentMethod, setExchangePaymentMethod] = useState<'cash' | 'credit'>('cash');
   const [exchangeCart, setExchangeCart] = useState<CartItem[]>([]);
   const [productSearch, setProductSearch] = useState('');
+  const deferredProductSearch = useDeferredValue(productSearch.trim().toLowerCase());
   const [returnNote, setReturnNote] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
@@ -67,7 +71,6 @@ export function ReturnsExchangePage({
     customerName?: string;
   } | null>(null);
 
-  // مزامنة الفاتورة المحددة مسبقاً عند تغير الخاصية بدون useEffect
   if (preselectedSaleId !== prevPreselectedSaleId) {
     setPrevPreselectedSaleId(preselectedSaleId);
     if (preselectedSaleId) {
@@ -79,69 +82,140 @@ export function ReturnsExchangePage({
     }
   }
 
-  const sales = useLiveQuery(
-    () => db.sales.where('store_id').equals(storeId).toArray(),
-    [storeId],
+  // 1. Pagination مفهرس للفواتير (يجلب 12 فاتورة فقط في كل صفحة من IndexedDB مباشرة)
+  const paginatedSales = usePaginatedDexie<Sale>({
+    pageSize: 12,
+    searchQuery: saleSearch,
+    deps: [storeId],
+    countTotal: () => db.sales.where('store_id').equals(storeId).count(),
+    queryPage: (offset, limit) =>
+      db.sales
+        .where('[store_id+client_created_at]')
+        .between([storeId, Dexie.minKey], [storeId, Dexie.maxKey])
+        .reverse()
+        .offset(offset)
+        .limit(limit)
+        .toArray(),
+    searchItems: async (q) => {
+      const lower = q.toLowerCase();
+      const matchingCustomers = await db.customers
+        .where('store_id')
+        .equals(storeId)
+        .filter((c) => c.name.toLowerCase().includes(lower) || c.phone.includes(lower))
+        .primaryKeys();
+      const custSet = new Set(matchingCustomers);
+
+      return db.sales
+        .where('[store_id+client_created_at]')
+        .between([storeId, Dexie.minKey], [storeId, Dexie.maxKey])
+        .reverse()
+        .filter(
+          (s) =>
+            s.id.toLowerCase().includes(lower) ||
+            (Boolean(s.customer_id) && custSet.has(s.customer_id!)),
+        )
+        .limit(100)
+        .toArray();
+    },
+  });
+
+  // 2. Pagination مفهرس لسجل المرتجعات (15 صف في الصفحة)
+  const paginatedReturns = usePaginatedDexie<SaleReturn>({
+    pageSize: 15,
+    deps: [storeId],
+    countTotal: () => db.sale_returns.where('store_id').equals(storeId).count(),
+    queryPage: (offset, limit) =>
+      db.sale_returns
+        .where('[store_id+created_at]')
+        .between([storeId, Dexie.minKey], [storeId, Dexie.maxKey])
+        .reverse()
+        .offset(offset)
+        .limit(limit)
+        .toArray(),
+  });
+
+  // 3. جلب الفاتورة المختارة وبنودها ومرتجعاتها السابقة فقط (O(1) Indexed Lookup)
+  const activeSale = useLiveQuery(
+    () => (selectedSaleId ? db.sales.get(selectedSaleId) : undefined),
+    [selectedSaleId],
+  );
+
+  const selectedSaleItems = useLiveQuery(
+    () =>
+      selectedSaleId
+        ? db.sale_items.where('[store_id+sale_id]').equals([storeId, selectedSaleId]).toArray()
+        : Promise.resolve([] as SaleItem[]),
+    [storeId, selectedSaleId],
     [],
   );
-  const saleItems = useLiveQuery(
-    () => db.sale_items.where('store_id').equals(storeId).toArray(),
-    [storeId],
+
+  const selectedSalePrevReturns = useLiveQuery(
+    () =>
+      selectedSaleId
+        ? db.sale_returns.where('[store_id+sale_id]').equals([storeId, selectedSaleId]).toArray()
+        : Promise.resolve([] as SaleReturn[]),
+    [storeId, selectedSaleId],
     [],
   );
-  const saleReturns = useLiveQuery(
-    () => db.sale_returns.where('store_id').equals(storeId).toArray(),
-    [storeId],
+
+  const activeSaleCustomer = useLiveQuery(
+    () => (activeSale?.customer_id ? db.customers.get(activeSale.customer_id) : undefined),
+    [activeSale?.customer_id],
+  );
+
+  // خريطة أسماء العملاء للفواتير المعروضة في الصفحة الحالية فقط
+  const pageCustomersMap = useLiveQuery(
+    async () => {
+      const ids = Array.from(
+        new Set(
+          paginatedSales.items.map((s) => s.customer_id).filter((id): id is string => Boolean(id)),
+        ),
+      );
+      if (ids.length === 0) return new Map<string, string>();
+      const list = await db.customers.bulkGet(ids);
+      const map = new Map<string, string>();
+      for (const c of list) {
+        if (c) map.set(c.id, c.name);
+      }
+      return map;
+    },
+    [paginatedSales.items],
+    new Map<string, string>(),
+  );
+
+  // جلب 8 أصناف بديلة فقط عند الاستبدال
+  const replacementSuggestions = useLiveQuery(
+    async () => {
+      if (operationMode !== 'exchange') return [] as Product[];
+      if (!deferredProductSearch) {
+        return db.products
+          .where('store_id')
+          .equals(storeId)
+          .filter((p) => p.is_active !== false)
+          .limit(8)
+          .toArray();
+      }
+      return db.products
+        .where('store_id')
+        .equals(storeId)
+        .filter(
+          (p) =>
+            p.is_active !== false &&
+            (p.name.toLowerCase().includes(deferredProductSearch) ||
+              p.barcode.includes(deferredProductSearch)),
+        )
+        .limit(8)
+        .toArray();
+    },
+    [storeId, operationMode, deferredProductSearch],
     [],
   );
-  const products = useLiveQuery(
-    () => db.products.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
-  const customers = useLiveQuery(
-    () => db.customers.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
-  const ledger = useLiveQuery(
-    () => db.customer_ledger.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
+
   const openShift = useLiveQuery(
     () => db.shifts.where({ store_id: storeId, status: 'open' }).first(),
     [storeId],
   );
 
-  // الفواتير مرتبة من الأحدث للأقدم
-  const sortedSales = useMemo(
-    () => [...sales].sort((a, b) => b.client_created_at.localeCompare(a.client_created_at)),
-    [sales],
-  );
-
-  const filteredSales = useMemo(() => {
-    const q = saleSearch.trim().toLowerCase();
-    if (!q) return sortedSales.slice(0, 25);
-    return sortedSales
-      .filter((s) => {
-        if (s.id.toLowerCase().includes(q)) return true;
-        const cust = s.customer_id ? customers.find((c) => c.id === s.customer_id) : null;
-        if (cust && (cust.name.toLowerCase().includes(q) || cust.phone.includes(q))) return true;
-        const hasItem = saleItems.some(
-          (si) => si.sale_id === s.id && si.product_name.toLowerCase().includes(q),
-        );
-        return hasItem;
-      })
-      .slice(0, 25);
-  }, [sortedSales, saleSearch, customers, saleItems]);
-
-  const activeSale = useMemo(
-    () => sales.find((s) => s.id === selectedSaleId) ?? null,
-    [sales, selectedSaleId],
-  );
-
-  // ضبط طريقة التسوية الافتراضية بمجرد تحميل بيانات الفاتورة المختارة
   if (activeSale && activeSale.id !== syncedSaleDefaultsId) {
     setSyncedSaleDefaultsId(activeSale.id);
     setRefundMethod(
@@ -150,29 +224,18 @@ export function ReturnsExchangePage({
     setExchangePaymentMethod(activeSale.payment_method);
   }
 
-  const activeSaleCustomer = useMemo(() => {
-    if (!activeSale?.customer_id) return null;
-    return customers.find((c) => c.id === activeSale.customer_id) ?? null;
-  }, [activeSale, customers]);
-
-  // حساب الكميات التي تم إرجاعها مسبقاً من نفس الفاتورة
   const alreadyReturnedByProduct = useMemo(() => {
     const map: Record<string, number> = {};
-    if (!activeSale) return map;
-    const prevReturns = saleReturns.filter((r) => r.sale_id === activeSale.id);
-    for (const ret of prevReturns) {
+    for (const ret of selectedSalePrevReturns) {
       for (const item of ret.items) {
         map[item.product_id] = (map[item.product_id] ?? 0) + item.qty;
       }
     }
     return map;
-  }, [activeSale, saleReturns]);
+  }, [selectedSalePrevReturns]);
 
-  // بنود الفاتورة المختارة مع المتاح للإرجاع
   const activeSaleLines = useMemo(() => {
-    if (!activeSale) return [];
-    const lines = saleItems.filter((si) => si.sale_id === activeSale.id);
-    return lines.map((line) => {
+    return selectedSaleItems.map((line) => {
       const previouslyReturned = alreadyReturnedByProduct[line.product_id] ?? 0;
       const maxReturnable = Math.max(0, line.qty - previouslyReturned);
       const selectedQty = Math.min(maxReturnable, returnQuantities[line.product_id] ?? 0);
@@ -183,7 +246,7 @@ export function ReturnsExchangePage({
         selectedQty,
       };
     });
-  }, [activeSale, saleItems, alreadyReturnedByProduct, returnQuantities]);
+  }, [selectedSaleItems, alreadyReturnedByProduct, returnQuantities]);
 
   const handleSelectSale = (sale: Sale) => {
     setSelectedSaleId(sale.id);
@@ -214,7 +277,6 @@ export function ReturnsExchangePage({
     setReturnQuantities(allMap);
   };
 
-  // حساب قيمة الأصناف المرتجعة (مع مراعاة نسبة الخصم إن وجد على الفاتورة الأصلية)
   const discountRatio = useMemo(() => {
     if (!activeSale || activeSale.subtotal_piasters <= 0) return 1;
     return activeSale.total_piasters / activeSale.subtotal_piasters;
@@ -227,17 +289,6 @@ export function ReturnsExchangePage({
     );
     return Math.round(rawSum * discountRatio);
   }, [activeSaleLines, discountRatio]);
-
-  // أصناف الاستبدال البديلة
-  const activeProducts = useMemo(() => products.filter((p) => p.is_active !== false), [products]);
-
-  const filteredReplacementProducts = useMemo(() => {
-    const q = productSearch.trim().toLowerCase();
-    if (!q) return activeProducts.slice(0, 8);
-    return activeProducts
-      .filter((p) => p.name.toLowerCase().includes(q) || p.barcode.includes(q))
-      .slice(0, 8);
-  }, [activeProducts, productSearch]);
 
   const addReplacementItem = (product: Product) => {
     playBeep();
@@ -263,7 +314,6 @@ export function ReturnsExchangePage({
     [exchangeCart],
   );
 
-  // صافي الفرق: موجب = العميل يدفع الفرق | سالب = المتجر يرد الفرق للعميل
   const netDifferencePiasters = exchangeTotalPiasters - returnTotalPiasters;
 
   const handleConfirmOperation = async (shouldPrint: boolean) => {
@@ -300,19 +350,20 @@ export function ReturnsExchangePage({
       return;
     }
 
-    // التحقق من سقف ائتمان العميل في حال وجود فرق آجل إضافي لصالح المتجر
     if (
       operationMode === 'exchange' &&
       exchangePaymentMethod === 'credit' &&
       activeSaleCustomer &&
       netDifferencePiasters > 0
     ) {
-      const currentDebt = ledger
-        .filter((l) => l.customer_id === activeSaleCustomer.id)
-        .reduce(
-          (sum, l) => (l.type === 'debit' ? sum + l.amount_piasters : sum - l.amount_piasters),
-          0,
-        );
+      const custEntries = await db.customer_ledger
+        .where('[store_id+customer_id+created_at]')
+        .between([storeId, activeSaleCustomer.id, ''], [storeId, activeSaleCustomer.id, '\uffff'])
+        .toArray();
+      const currentDebt = custEntries.reduce(
+        (sum, l) => (l.type === 'debit' ? sum + l.amount_piasters : sum - l.amount_piasters),
+        0,
+      );
       if (currentDebt + netDifferencePiasters > activeSaleCustomer.credit_limit_piasters) {
         setFeedback({
           type: 'error',
@@ -354,7 +405,6 @@ export function ReturnsExchangePage({
       created_at: now,
     };
 
-    // حركات إضافة المخزون للأصناف المرتجعة
     const returnMovements: StockMovement[] = selectedLines.map((l) => ({
       id: crypto.randomUUID(),
       store_id: storeId,
@@ -440,7 +490,6 @@ export function ReturnsExchangePage({
           await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
         }
 
-        // تحديث كشف حساب العميل للمرتجع الآجل أو الاستبدال
         if (activeSale.customer_id) {
           if (operationMode === 'return' && refundMethod === 'credit_note') {
             const creditEntry: CustomerLedgerEntry = {
@@ -459,7 +508,6 @@ export function ReturnsExchangePage({
               creditEntry as unknown as Record<string, unknown>,
             );
           } else if (operationMode === 'exchange') {
-            // تخفيض مديونية العميل بقيمة المرتجع إذا كانت الفاتورة الأصلية آجلة
             if (activeSale.payment_method === 'credit') {
               const creditEntry: CustomerLedgerEntry = {
                 id: crypto.randomUUID(),
@@ -477,7 +525,6 @@ export function ReturnsExchangePage({
                 creditEntry as unknown as Record<string, unknown>,
               );
             }
-            // إضافة الأصناف البديلة على حساب العميل إذا اختار الاستبدال الآجل
             if (exchangePaymentMethod === 'credit' && exchangeSaleId) {
               const debitEntry: CustomerLedgerEntry = {
                 id: crypto.randomUUID(),
@@ -547,40 +594,37 @@ export function ReturnsExchangePage({
     }
   };
 
-  const recentReturns = useMemo(
-    () => [...saleReturns].sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 15),
-    [saleReturns],
-  );
-
   return (
     <div className="space-y-5">
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* العمود الأيمن: البحث عن الفاتورة السابقة */}
+        {/* العمود الأيمن: الفواتير مع Pagination سريع */}
         <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
           <div className="p-4 border-b border-slate-100 space-y-3">
             <h2 className="font-bold text-slate-800 flex items-center gap-2">
               <RotateCcw className="w-5 h-5 text-emerald-600" />
-              اختر الفاتورة السابقة
+              اختر الفاتورة السابقة ({paginatedSales.totalItems})
             </h2>
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 value={saleSearch}
-                onChange={(e) => setSaleSearch(e.target.value)}
-                placeholder="رقم الفاتورة، اسم العميل، أو صنف..."
+                onChange={(e) => {
+                  setSaleSearch(e.target.value);
+                  paginatedSales.setPage(1);
+                }}
+                placeholder="رقم الفاتورة أو اسم العميل..."
                 className="w-full pr-9 pl-3 py-2.5 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
               />
             </div>
           </div>
 
-          <div className="divide-y divide-slate-100 max-h-130 overflow-y-auto">
-            {filteredSales.length === 0 ? (
+          <div className="divide-y divide-slate-100 flex-1 overflow-y-auto">
+            {paginatedSales.items.length === 0 ? (
               <p className="text-xs text-slate-400 py-12 text-center">لا توجد فواتير مطابقة</p>
             ) : (
-              filteredSales.map((s) => {
-                const cust = s.customer_id ? customers.find((c) => c.id === s.customer_id) : null;
-                const hasPreviousReturn = saleReturns.some((r) => r.sale_id === s.id);
+              paginatedSales.items.map((s) => {
+                const custName = s.customer_id ? pageCustomersMap.get(s.customer_id) : null;
                 const isSelected = selectedSaleId === s.id;
 
                 return (
@@ -588,6 +632,7 @@ export function ReturnsExchangePage({
                     key={s.id}
                     type="button"
                     onClick={() => handleSelectSale(s)}
+                    style={{ contentVisibility: 'auto' }}
                     className={`w-full text-right p-3.5 transition hover:bg-slate-50 ${
                       isSelected ? 'bg-emerald-50/70 border-r-4 border-emerald-600' : ''
                     }`}
@@ -602,26 +647,19 @@ export function ReturnsExchangePage({
                     </div>
                     <div className="flex items-center justify-between mt-1 text-[11px] text-slate-500">
                       <span>{new Date(s.client_created_at).toLocaleString('ar-EG')}</span>
-                      <div className="flex items-center gap-1">
-                        {hasPreviousReturn && (
-                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-semibold">
-                            بها مرتجع
-                          </span>
-                        )}
-                        <span
-                          className={`px-1.5 py-0.5 rounded font-semibold ${
-                            s.payment_method === 'cash'
-                              ? 'bg-emerald-50 text-emerald-700'
-                              : 'bg-amber-50 text-amber-700'
-                          }`}
-                        >
-                          {s.payment_method === 'cash' ? 'نقدي' : 'آجل'}
-                        </span>
-                      </div>
+                      <span
+                        className={`px-1.5 py-0.5 rounded font-semibold ${
+                          s.payment_method === 'cash'
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'bg-amber-50 text-amber-700'
+                        }`}
+                      >
+                        {s.payment_method === 'cash' ? 'نقدي' : 'آجل'}
+                      </span>
                     </div>
-                    {cust && (
+                    {custName && (
                       <p className="text-[11px] font-semibold text-slate-600 mt-1">
-                        العميل: {cust.name}
+                        العميل: {custName}
                       </p>
                     )}
                   </button>
@@ -629,6 +667,15 @@ export function ReturnsExchangePage({
               })
             )}
           </div>
+
+          <PaginationBar
+            compact
+            page={paginatedSales.page}
+            totalPages={paginatedSales.totalPages}
+            totalItems={paginatedSales.totalItems}
+            pageSize={paginatedSales.pageSize}
+            onPageChange={paginatedSales.setPage}
+          />
         </div>
 
         {/* العمود الأيسر: تفاصيل الفاتورة وتحديد المرتجع أو الاستبدال */}
@@ -642,7 +689,6 @@ export function ReturnsExchangePage({
             </div>
           ) : (
             <>
-              {/* رأس الفاتورة المختارة */}
               <div className="pb-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h3 className="font-extrabold text-base text-slate-800">
@@ -687,7 +733,6 @@ export function ReturnsExchangePage({
                 </div>
               )}
 
-              {/* جدول أصناف الفاتورة وتحديد كمية المرتجع */}
               <div className="overflow-x-auto border border-slate-200 rounded-xl">
                 <table className="w-full text-xs text-right">
                   <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
@@ -750,7 +795,6 @@ export function ReturnsExchangePage({
                 </table>
               </div>
 
-              {/* اختيار نوع العملية: مرتجع فقط أم استبدال بأصناف أخرى */}
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
@@ -778,7 +822,6 @@ export function ReturnsExchangePage({
                 </button>
               </div>
 
-              {/* خيارات التسوية للمرتجع فقط */}
               {operationMode === 'return' && (
                 <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
                   <p className="text-xs font-bold text-slate-700">طريقة تسوية قيمة المرتجع:</p>
@@ -813,7 +856,6 @@ export function ReturnsExchangePage({
                 </div>
               )}
 
-              {/* قسم اختيار الأصناف البديلة في حالة الاستبدال */}
               {operationMode === 'exchange' && (
                 <div className="p-4 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -831,7 +873,7 @@ export function ReturnsExchangePage({
                   </div>
 
                   <div className="flex flex-wrap gap-1.5">
-                    {filteredReplacementProducts.map((p) => (
+                    {replacementSuggestions.map((p) => (
                       <button
                         key={p.id}
                         type="button"
@@ -921,7 +963,6 @@ export function ReturnsExchangePage({
                 className="w-full p-2.5 rounded-xl border border-slate-300 text-xs"
               />
 
-              {/* شريط الملخص المالي النهائي */}
               <div className="p-4 rounded-xl bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-xs text-slate-400">إجمالي المرتجع</p>
@@ -983,10 +1024,10 @@ export function ReturnsExchangePage({
         </div>
       </div>
 
-      {/* سجل عمليات المرتجع والاستبدال الأخيرة */}
+      {/* سجل عمليات المرتجع والاستبدال مع Pagination */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800">
-          سجل حركات المرتجعات والاستبدال ({saleReturns.length})
+          سجل حركات المرتجعات والاستبدال ({paginatedReturns.totalItems})
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-right">
@@ -1001,15 +1042,15 @@ export function ReturnsExchangePage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {recentReturns.length === 0 ? (
+              {paginatedReturns.items.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="p-8 text-center text-slate-400">
                     لا توجد مرتجعات مسجلة حتى الآن
                   </td>
                 </tr>
               ) : (
-                recentReturns.map((ret) => (
-                  <tr key={ret.id}>
+                paginatedReturns.items.map((ret) => (
+                  <tr key={ret.id} style={{ contentVisibility: 'auto' }}>
                     <td className="p-3 text-slate-500">
                       {new Date(ret.created_at).toLocaleString('ar-EG')}
                     </td>
@@ -1046,6 +1087,15 @@ export function ReturnsExchangePage({
             </tbody>
           </table>
         </div>
+
+        <PaginationBar
+          page={paginatedReturns.page}
+          totalPages={paginatedReturns.totalPages}
+          totalItems={paginatedReturns.totalItems}
+          pageSize={paginatedReturns.pageSize}
+          onPageChange={paginatedReturns.setPage}
+          onPageSizeChange={paginatedReturns.setPageSize}
+        />
       </div>
 
       <ReturnReceipt80mm

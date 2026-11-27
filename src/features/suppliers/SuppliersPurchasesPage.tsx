@@ -1,4 +1,5 @@
-import { useState, useMemo, type FormEvent } from 'react';
+import { useState, useMemo, useDeferredValue, type FormEvent } from 'react';
+import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
   Truck,
@@ -20,6 +21,8 @@ import {
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
+import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
+import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
 import { useSettings } from '../settings/settings-context';
 import type {
@@ -51,26 +54,23 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
 
   const [subView, setSubView] = useState<SubView>('suppliers');
 
-  // حالة إدارة الموردين وكشف الحساب
   const [supplierSearch, setSupplierSearch] = useState('');
   const [selectedSupplierId, setSelectedSupplierId] = useState<string>('');
   const [addSupplierModalOpen, setAddSupplierModalOpen] = useState(false);
 
-  // نموذج إضافة مورد جديد
   const [newSupplierName, setNewSupplierName] = useState('');
   const [newSupplierCompany, setNewSupplierCompany] = useState('');
   const [newSupplierPhone, setNewSupplierPhone] = useState('');
   const [newSupplierNotes, setNewSupplierNotes] = useState('');
 
-  // نموذج سداد مستحقات مورد
   const [paymentAmountInput, setPaymentAmountInput] = useState('');
   const [paymentSource, setPaymentSource] = useState<'drawer' | 'external'>('drawer');
   const [paymentNote, setPaymentNote] = useState('');
 
-  // حالة تسجيل فاتورة مشتريات جديدة
   const [invoiceSupplierId, setInvoiceSupplierId] = useState('');
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [productSearch, setProductSearch] = useState('');
+  const deferredProductSearch = useDeferredValue(productSearch.trim().toLowerCase());
   const [draftLines, setDraftLines] = useState<DraftPurchaseLine[]>([]);
   const [invoicePaymentMode, setInvoicePaymentMode] = useState<'credit' | 'cash'>('credit');
   const [upfrontPaidInput, setUpfrontPaidInput] = useState('');
@@ -82,91 +82,149 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
     null,
   );
 
-  const suppliers = useLiveQuery(
-    () => db.suppliers.where('store_id').equals(storeId).toArray(),
+  // 1. Pagination مفهرس لقائمة الموردين
+  const paginatedSuppliers = usePaginatedDexie<Supplier>({
+    pageSize: 12,
+    searchQuery: supplierSearch,
+    deps: [storeId],
+    countTotal: () => db.suppliers.where('store_id').equals(storeId).count(),
+    queryPage: (offset, limit) =>
+      db.suppliers
+        .where('[store_id+name]')
+        .between([storeId, Dexie.minKey], [storeId, Dexie.maxKey])
+        .offset(offset)
+        .limit(limit)
+        .toArray(),
+    searchItems: (q) => {
+      const lower = q.toLowerCase();
+      return db.suppliers
+        .where('store_id')
+        .equals(storeId)
+        .filter(
+          (s) =>
+            s.name.toLowerCase().includes(lower) ||
+            (s.company_name ?? '').toLowerCase().includes(lower) ||
+            s.phone.includes(lower),
+        )
+        .toArray();
+    },
+  });
+
+  // 2. حساب أرصدة الموردين باستخدام مؤشر (Cursor) خفيف بدون تحميل كائنات كاملة في الذاكرة
+  const summaryStats = useLiveQuery(
+    async () => {
+      const balances: Record<string, number> = {};
+      await db.supplier_ledger
+        .where('store_id')
+        .equals(storeId)
+        .each((entry) => {
+          const delta = entry.type === 'debit' ? entry.amount_piasters : -entry.amount_piasters;
+          balances[entry.supplier_id] = (balances[entry.supplier_id] ?? 0) + delta;
+        });
+
+      let totalPurchases = 0;
+      await db.purchase_invoices
+        .where('store_id')
+        .equals(storeId)
+        .each((inv) => {
+          totalPurchases += inv.total_piasters;
+        });
+
+      const totalPayables = Object.values(balances).reduce((s, v) => s + Math.max(0, v), 0);
+      return { balances, totalPurchases, totalPayables };
+    },
     [storeId],
+    { balances: {} as Record<string, number>, totalPurchases: 0, totalPayables: 0 },
+  );
+
+  const effectiveSelectedSupplierId = useMemo(() => {
+    if (selectedSupplierId) return selectedSupplierId;
+    return paginatedSuppliers.items[0]?.id ?? '';
+  }, [selectedSupplierId, paginatedSuppliers.items]);
+
+  const activeSupplier = useLiveQuery(
+    () => (effectiveSelectedSupplierId ? db.suppliers.get(effectiveSelectedSupplierId) : undefined),
+    [effectiveSelectedSupplierId],
+  );
+
+  const activeSupplierBalance = activeSupplier
+    ? (summaryStats.balances[activeSupplier.id] ?? 0)
+    : 0;
+
+  // 3. Pagination مفهرس لكشف حساب المورد المختار فقط
+  const paginatedSupplierLedger = usePaginatedDexie<SupplierLedgerEntry>({
+    pageSize: 15,
+    deps: [storeId, effectiveSelectedSupplierId],
+    countTotal: () =>
+      effectiveSelectedSupplierId
+        ? db.supplier_ledger
+            .where('[store_id+supplier_id+created_at]')
+            .between(
+              [storeId, effectiveSelectedSupplierId, Dexie.minKey],
+              [storeId, effectiveSelectedSupplierId, Dexie.maxKey],
+            )
+            .count()
+        : Promise.resolve(0),
+    queryPage: (offset, limit) =>
+      effectiveSelectedSupplierId
+        ? db.supplier_ledger
+            .where('[store_id+supplier_id+created_at]')
+            .between(
+              [storeId, effectiveSelectedSupplierId, Dexie.minKey],
+              [storeId, effectiveSelectedSupplierId, Dexie.maxKey],
+            )
+            .reverse()
+            .offset(offset)
+            .limit(limit)
+            .toArray()
+        : Promise.resolve([] as SupplierLedgerEntry[]),
+  });
+
+  // جلب 15 صنف فقط عند البحث في شاشة فاتورة المشتريات
+  const purchaseProductSuggestions = useLiveQuery(
+    async () => {
+      if (subView !== 'new-invoice') return [] as Product[];
+      if (!deferredProductSearch) {
+        return db.products
+          .where('store_id')
+          .equals(storeId)
+          .filter((p) => p.is_active !== false)
+          .limit(15)
+          .toArray();
+      }
+      return db.products
+        .where('store_id')
+        .equals(storeId)
+        .filter(
+          (p) =>
+            p.is_active !== false &&
+            (p.name.toLowerCase().includes(deferredProductSearch) ||
+              p.barcode.includes(deferredProductSearch)),
+        )
+        .limit(15)
+        .toArray();
+    },
+    [storeId, subView, deferredProductSearch],
     [],
   );
-  const purchaseInvoices = useLiveQuery(
-    () => db.purchase_invoices.where('store_id').equals(storeId).toArray(),
-    [storeId],
+
+  const allSuppliersList = useLiveQuery(
+    () =>
+      subView === 'new-invoice'
+        ? db.suppliers
+            .where('[store_id+name]')
+            .between([storeId, ''], [storeId, '\uffff'])
+            .toArray()
+        : Promise.resolve([] as Supplier[]),
+    [storeId, subView],
     [],
   );
-  const supplierLedger = useLiveQuery(
-    () => db.supplier_ledger.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
-  const products = useLiveQuery(
-    () => db.products.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
+
   const openShift = useLiveQuery(
     () => db.shifts.where({ store_id: storeId, status: 'open' }).first(),
     [storeId],
   );
 
-  // حساب المستحقات الحالية لكل مورد (debit = فواتير مشتريات | credit = سداد دفعات)
-  const balanceBySupplier = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const entry of supplierLedger) {
-      const delta = entry.type === 'debit' ? entry.amount_piasters : -entry.amount_piasters;
-      map[entry.supplier_id] = (map[entry.supplier_id] ?? 0) + delta;
-    }
-    return map;
-  }, [supplierLedger]);
-
-  const totalPayablesPiasters = useMemo(
-    () => Object.values(balanceBySupplier).reduce((sum, val) => sum + Math.max(0, val), 0),
-    [balanceBySupplier],
-  );
-
-  const totalPurchasesPiasters = useMemo(
-    () => purchaseInvoices.reduce((sum, inv) => sum + inv.total_piasters, 0),
-    [purchaseInvoices],
-  );
-
-  const filteredSuppliers = useMemo(() => {
-    const q = supplierSearch.trim().toLowerCase();
-    if (!q) return suppliers;
-    return suppliers.filter(
-      (s) =>
-        s.name.toLowerCase().includes(q) ||
-        (s.company_name ?? '').toLowerCase().includes(q) ||
-        s.phone.includes(q),
-    );
-  }, [suppliers, supplierSearch]);
-
-  const effectiveSelectedSupplierId = useMemo(() => {
-    if (selectedSupplierId && suppliers.some((s) => s.id === selectedSupplierId)) {
-      return selectedSupplierId;
-    }
-    return suppliers[0]?.id ?? '';
-  }, [selectedSupplierId, suppliers]);
-
-  const activeSupplier = useMemo(
-    () => suppliers.find((s) => s.id === effectiveSelectedSupplierId) ?? null,
-    [suppliers, effectiveSelectedSupplierId],
-  );
-
-  const activeSupplierBalance = activeSupplier ? (balanceBySupplier[activeSupplier.id] ?? 0) : 0;
-
-  const activeSupplierLedger = useMemo(() => {
-    if (!activeSupplier) return [];
-    return supplierLedger
-      .filter((l) => l.supplier_id === activeSupplier.id)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  }, [supplierLedger, activeSupplier]);
-
-  const activeSupplierInvoices = useMemo(() => {
-    if (!activeSupplier) return [];
-    return purchaseInvoices
-      .filter((inv) => inv.supplier_id === activeSupplier.id)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  }, [purchaseInvoices, activeSupplier]);
-
-  // إضافة مورد جديد
   const handleCreateSupplier = async (e: FormEvent) => {
     e.preventDefault();
     const name = newSupplierName.trim();
@@ -200,7 +258,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
     setFeedback({ type: 'success', text: `تم إضافة المورد (${newSupplier.name}) بنجاح` });
   };
 
-  // سداد دفعة لمورد
   const handleRecordSupplierPayment = async (e: FormEvent) => {
     e.preventDefault();
     if (!activeSupplier) return;
@@ -274,17 +331,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
     });
   };
 
-  // وظائف فاتورة المشتريات الجديدة
-  const activeProducts = useMemo(() => products.filter((p) => p.is_active !== false), [products]);
-
-  const filteredProductsForPurchase = useMemo(() => {
-    const q = productSearch.trim().toLowerCase();
-    if (!q) return activeProducts.slice(0, 10);
-    return activeProducts
-      .filter((p) => p.name.toLowerCase().includes(q) || p.barcode.includes(q))
-      .slice(0, 10);
-  }, [activeProducts, productSearch]);
-
   const addProductToPurchase = (product: Product) => {
     playBeep();
     setDraftLines((prev) => {
@@ -335,7 +381,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
   const handleSavePurchaseInvoice = async (e: FormEvent) => {
     e.preventDefault();
     const targetSupplierId = invoiceSupplierId || effectiveSelectedSupplierId;
-    const supplier = suppliers.find((s) => s.id === targetSupplierId);
+    const supplier = targetSupplierId ? await db.suppliers.get(targetSupplierId) : undefined;
 
     if (!supplier) {
       setFeedback({ type: 'error', text: 'اختر المورد أولاً قبل حفظ فاتورة المشتريات' });
@@ -472,7 +518,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
           }
         }
 
-        // تحديث سعر التكلفة للأصناف في قاعدة البيانات
         if (updateCostPrices) {
           for (const line of draftLines) {
             const newCost = Math.max(0, toPiasters(line.unitCostInput || 0));
@@ -510,26 +555,27 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
 
   return (
     <div className="space-y-5">
-      {/* بطاقات الملخص المالي للموردين والمشتريات */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p className="text-xs text-slate-500">إجمالي مستحقات الموردين (الآجل)</p>
           <p className="text-2xl font-extrabold text-rose-600 mt-1">
-            {formatMoney(totalPayablesPiasters)} {settings.currencyLabel}
+            {formatMoney(summaryStats.totalPayables)} {settings.currencyLabel}
           </p>
         </div>
 
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
           <p className="text-xs text-slate-500">إجمالي فواتير المشتريات المسجلة</p>
           <p className="text-2xl font-extrabold text-slate-800 mt-1">
-            {formatMoney(totalPurchasesPiasters)} {settings.currencyLabel}
+            {formatMoney(summaryStats.totalPurchases)} {settings.currencyLabel}
           </p>
         </div>
 
         <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
           <div>
             <p className="text-xs text-slate-500">عدد الموردين المسجلين</p>
-            <p className="text-2xl font-extrabold text-emerald-700 mt-1">{suppliers.length}</p>
+            <p className="text-2xl font-extrabold text-emerald-700 mt-1">
+              {paginatedSuppliers.totalItems}
+            </p>
           </div>
           <button
             type="button"
@@ -542,7 +588,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
         </div>
       </div>
 
-      {/* شريط التبديل بين إدارة الموردين وتسجيل فاتورة مشتريات */}
       <div className="bg-white p-2 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-1.5">
           <button
@@ -599,12 +644,9 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
         </div>
       )}
 
-      {/* ========================================================= */}
-      {/* العرض 1: قائمة الموردين وكشف الحساب وسداد المستحقات       */}
-      {/* ========================================================= */}
       {subView === 'suppliers' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* العمود الأيمن: قائمة الموردين */}
+          {/* قائمة الموردين مع Pagination */}
           <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
             <div className="p-4 border-b border-slate-100 space-y-3">
               <div className="flex items-center justify-between">
@@ -625,19 +667,22 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                 <input
                   type="text"
                   value={supplierSearch}
-                  onChange={(e) => setSupplierSearch(e.target.value)}
+                  onChange={(e) => {
+                    setSupplierSearch(e.target.value);
+                    paginatedSuppliers.setPage(1);
+                  }}
                   placeholder="بحث باسم المورد أو الشركة أو الهاتف..."
                   className="w-full pr-9 pl-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none"
                 />
               </div>
             </div>
 
-            <div className="divide-y divide-slate-100 max-h-130 overflow-y-auto">
-              {filteredSuppliers.length === 0 ? (
+            <div className="divide-y divide-slate-100 flex-1 overflow-y-auto">
+              {paginatedSuppliers.items.length === 0 ? (
                 <p className="p-10 text-center text-xs text-slate-400">لا يوجد موردون مطابقون</p>
               ) : (
-                filteredSuppliers.map((sup) => {
-                  const balance = balanceBySupplier[sup.id] ?? 0;
+                paginatedSuppliers.items.map((sup) => {
+                  const balance = summaryStats.balances[sup.id] ?? 0;
                   const isSelected = sup.id === effectiveSelectedSupplierId;
 
                   return (
@@ -646,8 +691,10 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                       type="button"
                       onClick={() => {
                         setSelectedSupplierId(sup.id);
+                        paginatedSupplierLedger.setPage(1);
                         setFeedback(null);
                       }}
+                      style={{ contentVisibility: 'auto' }}
                       className={`w-full text-right p-3.5 transition hover:bg-slate-50 flex items-center justify-between gap-2 ${
                         isSelected ? 'bg-emerald-50/70 border-r-4 border-emerald-600' : ''
                       }`}
@@ -675,9 +722,17 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                 })
               )}
             </div>
+
+            <PaginationBar
+              compact
+              page={paginatedSuppliers.page}
+              totalPages={paginatedSuppliers.totalPages}
+              totalItems={paginatedSuppliers.totalItems}
+              pageSize={paginatedSuppliers.pageSize}
+              onPageChange={paginatedSuppliers.setPage}
+            />
           </div>
 
-          {/* العمود الأيسر: تفاصيل المورد، سداد دفعة، وكشف الحساب */}
           <div className="lg:col-span-8 space-y-5">
             {!activeSupplier ? (
               <div className="bg-white p-16 rounded-2xl border border-slate-200 text-center text-slate-400">
@@ -686,7 +741,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
               </div>
             ) : (
               <>
-                {/* بطاقة بيانات المورد والرصيد */}
                 <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-4">
                   <div className="space-y-1">
                     <h3 className="font-extrabold text-lg text-slate-800">{activeSupplier.name}</h3>
@@ -737,7 +791,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                   </div>
                 </div>
 
-                {/* نموذج سداد مستحقات للمورد */}
                 <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <h4 className="font-bold text-sm text-slate-800 flex items-center gap-2">
@@ -798,19 +851,16 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                   </form>
                 </div>
 
-                {/* كشف حساب المورد (فواتير المشتريات + الدفعات المسددة) */}
+                {/* كشف حساب المورد مع Pagination */}
                 <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
                   <div className="p-4 border-b border-slate-100 flex items-center justify-between">
                     <span className="font-bold text-sm text-slate-800 flex items-center gap-2">
                       <Receipt className="w-4 h-4 text-slate-600" />
-                      كشف حساب المورد ({activeSupplierLedger.length} حركة)
-                    </span>
-                    <span className="text-xs text-slate-400">
-                      عدد الفواتير: {activeSupplierInvoices.length}
+                      كشف حساب المورد ({paginatedSupplierLedger.totalItems} حركة)
                     </span>
                   </div>
 
-                  <div className="overflow-x-auto max-h-80">
+                  <div className="overflow-x-auto">
                     <table className="w-full text-xs text-right">
                       <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                         <tr>
@@ -821,15 +871,15 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {activeSupplierLedger.length === 0 ? (
+                        {paginatedSupplierLedger.items.length === 0 ? (
                           <tr>
                             <td colSpan={4} className="p-8 text-center text-slate-400">
                               لا توجد حركات مسجلة لهذا المورد حتى الآن
                             </td>
                           </tr>
                         ) : (
-                          activeSupplierLedger.map((entry) => (
-                            <tr key={entry.id}>
+                          paginatedSupplierLedger.items.map((entry) => (
+                            <tr key={entry.id} style={{ contentVisibility: 'auto' }}>
                               <td className="p-3 text-slate-500">
                                 {new Date(entry.created_at).toLocaleString('ar-EG')}
                               </td>
@@ -859,6 +909,15 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                       </tbody>
                     </table>
                   </div>
+
+                  <PaginationBar
+                    page={paginatedSupplierLedger.page}
+                    totalPages={paginatedSupplierLedger.totalPages}
+                    totalItems={paginatedSupplierLedger.totalItems}
+                    pageSize={paginatedSupplierLedger.pageSize}
+                    onPageChange={paginatedSupplierLedger.setPage}
+                    onPageSizeChange={paginatedSupplierLedger.setPageSize}
+                  />
                 </div>
               </>
             )}
@@ -866,15 +925,11 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
         </div>
       )}
 
-      {/* ========================================================= */}
-      {/* العرض 2: تسجيل فاتورة مشتريات جديدة وتحديث المخزون        */}
-      {/* ========================================================= */}
       {subView === 'new-invoice' && (
         <form
           onSubmit={handleSavePurchaseInvoice}
           className="grid grid-cols-1 lg:grid-cols-12 gap-5"
         >
-          {/* العمود الأيمن: اختيار الأصناف المشتراة */}
           <div className="lg:col-span-5 bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
             <h3 className="font-bold text-sm text-slate-800">اختر الأصناف الواردة في الفاتورة</h3>
             <div className="relative">
@@ -889,7 +944,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
             </div>
 
             <div className="divide-y divide-slate-100 max-h-115 overflow-y-auto">
-              {filteredProductsForPurchase.map((product) => (
+              {purchaseProductSuggestions.map((product) => (
                 <button
                   key={product.id}
                   type="button"
@@ -908,7 +963,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
             </div>
           </div>
 
-          {/* العمود الأيسر: بنود فاتورة المشتريات وبيانات المورد والسداد */}
           <div className="lg:col-span-7 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
@@ -921,7 +975,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                     className="flex-1 p-2.5 rounded-xl border border-slate-300 text-xs bg-white"
                   >
                     <option value="">-- اختر المورد --</option>
-                    {suppliers.map((s) => (
+                    {allSuppliersList.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
                       </option>
@@ -952,7 +1006,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
               </div>
             </div>
 
-            {/* جدول الأصناف المضافة للفاتورة */}
             <div className="border border-slate-200 rounded-xl overflow-x-auto">
               <table className="w-full text-xs text-right">
                 <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
@@ -1026,7 +1079,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
               </table>
             </div>
 
-            {/* خيارات الدفع وتحديث التكلفة */}
             <div className="grid grid-cols-2 gap-2.5">
               <button
                 type="button"
@@ -1132,7 +1184,6 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
         </form>
       )}
 
-      {/* نافذة إضافة مورد جديد */}
       {addSupplierModalOpen && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4">

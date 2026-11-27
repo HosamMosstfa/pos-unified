@@ -1,0 +1,4 @@
+{
+  "cSpell.words": ["dexie", "supabase", "piasters", "outbox", "workbox", "tailwindcss", "lucide"],
+  "cSpell.ignoreRegExpList": ["/\\p{Script=Arabic}+/u"]
+}

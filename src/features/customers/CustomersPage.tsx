@@ -1,789 +1,463 @@
 import { useState, useMemo, type FormEvent } from 'react';
+import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
-import {
-  Users,
-  UserPlus,
-  HandCoins,
-  FileText,
-  Search,
-  CheckCircle2,
-  AlertTriangle,
-  MessageCircle,
-  Printer,
-  Edit3,
-  ChevronDown,
-  ChevronUp,
-  PlusCircle,
-  Wallet,
-} from 'lucide-react';
+import { Users, UserPlus, Search, Banknote, Receipt, CheckCircle2, X } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
+import { getAllCustomersDebtSummary } from '../../infrastructure/db/aggregators';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
+import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
+import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
 import { useSettings } from '../settings/settings-context';
-import type { Customer, CustomerLedgerEntry } from '../../core/types';
+import type { Customer, CustomerLedgerEntry, Payment } from '../../core/types';
 import { formatMoney, toPiasters } from '../../core/money';
 
 interface CustomersPageProps {
   preselectedCustomerId?: string | null;
 }
 
-type CustomerFilter = 'all' | 'indebted' | 'near_limit' | 'settled';
-
 export function CustomersPage({ preselectedCustomerId }: CustomersPageProps) {
-  const { storeId, storeName } = useAuth();
+  const { storeId } = useAuth();
   const { settings } = useSettings();
 
-  const [search, setSearch] = useState('');
-  const [filter, setFilter] = useState<CustomerFilter>('all');
-  const [sortBy, setSortBy] = useState<'debt_desc' | 'name_asc'>('debt_desc');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCustomerId, setSelectedCustomerId] = useState(preselectedCustomerId ?? '');
+  const [prevPreselectedId, setPrevPreselectedId] = useState(preselectedCustomerId);
 
-  // إضافة عميل جديد
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
-  const [limit, setLimit] = useState(String(settings.defaultCreditLimit));
-  const [notes, setNotes] = useState('');
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [newName, setNewName] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newLimitInput, setNewLimitInput] = useState(String(settings.defaultCreditLimit || 1000));
+  const [newNotes, setNewNotes] = useState('');
 
-  // العميل المحدد وإدارته
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>(preselectedCustomerId ?? '');
-  const [ledgerAction, setLedgerAction] = useState<'credit' | 'debit'>('credit');
-  const [amountInput, setAmountInput] = useState('');
-  const [entryNote, setEntryNote] = useState('');
-  const [ledgerFilter, setLedgerFilter] = useState<'all' | 'debit' | 'credit'>('all');
-  const [expandedSaleId, setExpandedSaleId] = useState<string | null>(null);
+  const [payAmountInput, setPayAmountInput] = useState('');
+  const [payNote, setPayNote] = useState('');
+  const [feedback, setFeedback] = useState<string | null>(null);
 
-  // تعديل بيانات العميل
-  const [editingCustomer, setEditingCustomer] = useState(false);
-  const [editName, setEditName] = useState('');
-  const [editPhone, setEditPhone] = useState('');
-  const [editLimit, setEditLimit] = useState('');
-  const [editNotes, setEditNotes] = useState('');
-
-  const customers = useLiveQuery(
-    () => db.customers.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
-  const ledger = useLiveQuery(
-    () => db.customer_ledger.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
-  const saleItems = useLiveQuery(
-    () => db.sale_items.where('store_id').equals(storeId).toArray(),
-    [storeId],
-    [],
-  );
-
-  const debtByCustomer = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const entry of ledger) {
-      const delta = entry.type === 'debit' ? entry.amount_piasters : -entry.amount_piasters;
-      map[entry.customer_id] = (map[entry.customer_id] ?? 0) + delta;
+  if (preselectedCustomerId !== prevPreselectedId) {
+    setPrevPreselectedId(preselectedCustomerId);
+    if (preselectedCustomerId) {
+      setSelectedCustomerId(preselectedCustomerId);
     }
-    return map;
-  }, [ledger]);
+  }
 
-  const kpis = useMemo(() => {
-    let totalReceivables = 0;
-    let indebtedCount = 0;
-    for (const c of customers) {
-      const d = debtByCustomer[c.id] ?? 0;
-      if (d > 0) {
-        totalReceivables += d;
-        indebtedCount++;
-      }
-    }
-    const todayStr = new Date().toISOString().slice(0, 10);
-    const todayCollections = ledger
-      .filter((l) => l.type === 'credit' && l.created_at.startsWith(todayStr))
-      .reduce((sum, l) => sum + l.amount_piasters, 0);
+  // 1. Pagination مفهرس لقائمة العملاء
+  const paginatedCustomers = usePaginatedDexie<Customer>({
+    pageSize: 12,
+    searchQuery,
+    deps: [storeId],
+    countTotal: () => db.customers.where('store_id').equals(storeId).count(),
+    queryPage: (offset, limit) =>
+      db.customers
+        .where('[store_id+name]')
+        .between([storeId, Dexie.minKey], [storeId, Dexie.maxKey])
+        .offset(offset)
+        .limit(limit)
+        .toArray(),
+    searchItems: (q) => {
+      const lower = q.toLowerCase();
+      return db.customers
+        .where('store_id')
+        .equals(storeId)
+        .filter((c) => c.name.toLowerCase().includes(lower) || c.phone.includes(lower))
+        .toArray();
+    },
+  });
 
-    return { totalReceivables, indebtedCount, todayCollections };
-  }, [customers, debtByCustomer, ledger]);
+  // 2. ملخص المديونيات عبر مؤشر خفيف
+  const debtSummary = useLiveQuery(() => getAllCustomersDebtSummary(storeId), [storeId], {
+    debtByCustomer: {} as Record<string, number>,
+    totalReceivables: 0,
+  });
 
-  const filteredCustomers = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return customers
-      .filter((c) => {
-        const debt = debtByCustomer[c.id] ?? 0;
-        if (q && !c.name.toLowerCase().includes(q) && !c.phone.includes(q)) return false;
-        if (filter === 'indebted') return debt > 0;
-        if (filter === 'settled') return debt <= 0;
-        if (filter === 'near_limit') {
-          return c.credit_limit_piasters > 0 && debt >= c.credit_limit_piasters * 0.8;
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        if (sortBy === 'debt_desc') {
-          return (debtByCustomer[b.id] ?? 0) - (debtByCustomer[a.id] ?? 0);
-        }
-        return a.name.localeCompare(b.name, 'ar');
-      });
-  }, [customers, debtByCustomer, search, filter, sortBy]);
+  const effectiveCustomerId = useMemo(() => {
+    if (selectedCustomerId) return selectedCustomerId;
+    return paginatedCustomers.items[0]?.id ?? '';
+  }, [selectedCustomerId, paginatedCustomers.items]);
 
-  const activeCustomer = useMemo(
-    () => customers.find((c) => c.id === selectedCustomerId) ?? null,
-    [customers, selectedCustomerId],
+  const activeCustomer = useLiveQuery(
+    () => (effectiveCustomerId ? db.customers.get(effectiveCustomerId) : undefined),
+    [effectiveCustomerId],
   );
 
-  const activeCustomerDebt = activeCustomer ? (debtByCustomer[activeCustomer.id] ?? 0) : 0;
+  const activeDebt = activeCustomer ? (debtSummary.debtByCustomer[activeCustomer.id] ?? 0) : 0;
 
-  const activeCustomerLedger = useMemo(() => {
-    if (!activeCustomer) return [];
-    return ledger
-      .filter((l) => {
-        if (l.customer_id !== activeCustomer.id) return false;
-        if (ledgerFilter !== 'all' && l.type !== ledgerFilter) return false;
-        return true;
-      })
-      .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  }, [ledger, activeCustomer, ledgerFilter]);
+  // 3. Pagination مفهرس لكشف حساب العميل المختار فقط
+  const paginatedLedger = usePaginatedDexie<CustomerLedgerEntry>({
+    pageSize: 15,
+    deps: [storeId, effectiveCustomerId],
+    countTotal: () =>
+      effectiveCustomerId
+        ? db.customer_ledger
+            .where('[store_id+customer_id+created_at]')
+            .between(
+              [storeId, effectiveCustomerId, Dexie.minKey],
+              [storeId, effectiveCustomerId, Dexie.maxKey],
+            )
+            .count()
+        : Promise.resolve(0),
+    queryPage: (offset, limit) =>
+      effectiveCustomerId
+        ? db.customer_ledger
+            .where('[store_id+customer_id+created_at]')
+            .between(
+              [storeId, effectiveCustomerId, Dexie.minKey],
+              [storeId, effectiveCustomerId, Dexie.maxKey],
+            )
+            .reverse()
+            .offset(offset)
+            .limit(limit)
+            .toArray()
+        : Promise.resolve([] as CustomerLedgerEntry[]),
+  });
 
   const handleAddCustomer = async (e: FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !phone.trim()) return;
+    const cleanName = newName.trim();
+    if (!cleanName) return;
 
     const customer: Customer = {
       id: crypto.randomUUID(),
       store_id: storeId,
-      name: name.trim(),
-      phone: phone.trim(),
-      credit_limit_piasters: toPiasters(limit || 0),
-      notes: notes.trim() || undefined,
+      name: cleanName,
+      phone: newPhone.trim(),
+      credit_limit_piasters: Math.max(0, toPiasters(newLimitInput || 0)),
+      notes: newNotes.trim() || undefined,
       created_at: new Date().toISOString(),
     };
 
     await db.customers.put(customer);
     await enqueueOutbox('customers', customer.id, customer as unknown as Record<string, unknown>);
-    void flushOutbox();
+    void flushOutbox(false);
 
-    setName('');
-    setPhone('');
-    setNotes('');
-    setShowAddForm(false);
     setSelectedCustomerId(customer.id);
+    setNewName('');
+    setNewPhone('');
+    setNewNotes('');
+    setAddModalOpen(false);
+    setFeedback(`تم إضافة العميل (${customer.name}) بنجاح`);
   };
 
-  const startEditCustomer = (c: Customer) => {
-    setEditName(c.name);
-    setEditPhone(c.phone);
-    setEditLimit(String(c.credit_limit_piasters / 100));
-    setEditNotes(c.notes ?? '');
-    setEditingCustomer(true);
-  };
-
-  const handleSaveEditCustomer = async (e: FormEvent) => {
+  const handleCollectPayment = async (e: FormEvent) => {
     e.preventDefault();
-    if (!activeCustomer || !editName.trim()) return;
+    if (!activeCustomer) return;
 
-    const updated: Customer = {
-      ...activeCustomer,
-      name: editName.trim(),
-      phone: editPhone.trim(),
-      credit_limit_piasters: toPiasters(editLimit || 0),
-      notes: editNotes.trim() || undefined,
-    };
+    const amountPiasters = toPiasters(payAmountInput);
+    if (amountPiasters <= 0) return;
 
-    await db.customers.put(updated);
-    await enqueueOutbox('customers', updated.id, updated as unknown as Record<string, unknown>);
-    void flushOutbox();
-    setEditingCustomer(false);
-  };
-
-  const handleRecordLedgerEntry = async (e: FormEvent) => {
-    e.preventDefault();
-    const amountPiasters = toPiasters(amountInput);
-    if (!activeCustomer || amountPiasters <= 0) return;
-
-    const defaultNote =
-      ledgerAction === 'credit' ? 'سداد نقدي من العميل' : 'رصيد سابق / قيد مديونية يدوي';
-
+    const now = new Date().toISOString();
     const entry: CustomerLedgerEntry = {
       id: crypto.randomUUID(),
       store_id: storeId,
       customer_id: activeCustomer.id,
-      type: ledgerAction,
+      type: 'credit',
       amount_piasters: amountPiasters,
-      note: entryNote.trim() || defaultNote,
-      created_at: new Date().toISOString(),
+      note: payNote.trim() || `تحصيل نقدي من العميل (${activeCustomer.name})`,
+      created_at: now,
     };
 
-    await db.customer_ledger.put(entry);
-    await enqueueOutbox('customer_ledger', entry.id, entry as unknown as Record<string, unknown>);
-    void flushOutbox();
+    const payment: Payment = {
+      id: crypto.randomUUID(),
+      store_id: storeId,
+      sale_id: null,
+      customer_id: activeCustomer.id,
+      amount_piasters: amountPiasters,
+      method: 'cash',
+      created_at: now,
+    };
 
-    setAmountInput('');
-    setEntryNote('');
-  };
+    await db.transaction('rw', [db.customer_ledger, db.payments, db.outbox], async () => {
+      await db.customer_ledger.put(entry);
+      await db.payments.put(payment);
+      await enqueueOutbox('customer_ledger', entry.id, entry as unknown as Record<string, unknown>);
+      await enqueueOutbox('payments', payment.id, payment as unknown as Record<string, unknown>);
+    });
 
-  const handleSettleFullDebt = () => {
-    if (activeCustomerDebt <= 0) return;
-    setLedgerAction('credit');
-    setAmountInput((activeCustomerDebt / 100).toFixed(2));
-    setEntryNote('سداد كامل المديونية');
-  };
-
-  const handleWhatsAppReminder = (customer: Customer, debtPiasters: number) => {
-    const cleanPhone = customer.phone.replace(/\D/g, '');
-    const intlPhone = cleanPhone.startsWith('0') ? `2${cleanPhone}` : cleanPhone;
-    const displayStore = settings.customStoreName.trim() || storeName;
-    const msg = `مرحباً أ/ ${customer.name}، تحية طيبة من ${displayStore}.\nنود تذكيركم بأن إجمالي الرصيد المستحق على حسابكم هو: ${formatMoney(debtPiasters)} ${settings.currencyLabel}.\nشكراً لتعاملكم معنا.`;
-    window.open(`https://wa.me/${intlPhone}?text=${encodeURIComponent(msg)}`, '_blank');
-  };
-
-  const extractSalePrefix = (noteText: string): string | null => {
-    const match = noteText.match(/#([a-zA-Z0-9]{6})/);
-    return match ? match[1].toLowerCase() : null;
+    void flushOutbox(false);
+    setPayAmountInput('');
+    setPayNote('');
+    setFeedback(
+      `تم تحصيل ${formatMoney(amountPiasters)} ${settings.currencyLabel} من (${activeCustomer.name})`,
+    );
   };
 
   return (
     <div className="space-y-5">
-      {/* بطاقات ملخص الديون والتحصيل */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <p className="text-xs font-semibold text-slate-500">إجمالي الديون بالسوق</p>
-            <p className="text-2xl font-extrabold text-rose-600 mt-1">
-              {formatMoney(kpis.totalReceivables)}{' '}
-              <span className="text-xs font-normal text-slate-500">{settings.currencyLabel}</span>
-            </p>
-          </div>
-          <div className="w-11 h-11 rounded-xl bg-rose-50 text-rose-600 flex items-center justify-center">
-            <Wallet className="w-6 h-6" />
-          </div>
+      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p className="text-xs text-slate-500">إجمالي المستحقات لدى العملاء (الآجل)</p>
+          <p className="text-2xl font-extrabold text-amber-600">
+            {formatMoney(debtSummary.totalReceivables)} {settings.currencyLabel}
+          </p>
         </div>
 
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <p className="text-xs font-semibold text-slate-500">تحصيلات الآجل اليوم</p>
-            <p className="text-2xl font-extrabold text-emerald-600 mt-1">
-              {formatMoney(kpis.todayCollections)}{' '}
-              <span className="text-xs font-normal text-slate-500">{settings.currencyLabel}</span>
-            </p>
-          </div>
-          <div className="w-11 h-11 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
-            <HandCoins className="w-6 h-6" />
-          </div>
-        </div>
-
-        <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex items-center justify-between">
-          <div>
-            <p className="text-xs font-semibold text-slate-500">العملاء المسجلون / المدينون</p>
-            <p className="text-2xl font-extrabold text-slate-800 mt-1">
-              {kpis.indebtedCount}{' '}
-              <span className="text-sm font-normal text-slate-400">من {customers.length} عميل</span>
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => setShowAddForm((prev) => !prev)}
-            className="px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
-          >
-            <UserPlus className="w-4 h-4" />
-            عميل جديد
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={() => setAddModalOpen(true)}
+          className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+        >
+          <UserPlus className="w-4 h-4" />
+          عميل جديد
+        </button>
       </div>
 
-      {/* نموذج إضافة عميل جديد (قابل للطي لتوفير المساحة) */}
-      {showAddForm && (
-        <form
-          onSubmit={handleAddCustomer}
-          className="bg-white p-5 rounded-2xl border-2 border-emerald-200 shadow-sm space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <h3 className="font-bold text-slate-800 flex items-center gap-2">
-              <UserPlus className="w-5 h-5 text-emerald-600" />
-              إضافة عميل آجل جديد
-            </h3>
-            <button
-              type="button"
-              onClick={() => setShowAddForm(false)}
-              className="text-xs text-slate-400 hover:text-slate-600"
-            >
-              إغلاق
-            </button>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-            <input
-              type="text"
-              required
-              placeholder="اسم العميل بالكامل"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="p-3 rounded-xl border border-slate-300 text-sm"
-            />
-            <input
-              type="tel"
-              required
-              placeholder="رقم الموبايل"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              className="p-3 rounded-xl border border-slate-300 text-sm"
-            />
-            <input
-              type="number"
-              required
-              placeholder={`سقف الدين (${settings.currencyLabel})`}
-              value={limit}
-              onChange={(e) => setLimit(e.target.value)}
-              className="p-3 rounded-xl border border-slate-300 text-sm"
-            />
-            <input
-              type="text"
-              placeholder="ملاحظة (عنوان / طبيعة التعامل)"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-              className="p-3 rounded-xl border border-slate-300 text-sm"
-            />
-            <button
-              type="submit"
-              className="py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm rounded-xl"
-            >
-              حفظ العميل
-            </button>
-          </div>
-        </form>
+      {feedback && (
+        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+          <span>{feedback}</span>
+        </div>
       )}
 
-      {/* القسم الرئيسي: جدول العملاء + كشف الحساب التفاعلي */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* قائمة العملاء */}
-        <div className="lg:col-span-6 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-          <div className="p-4 border-b border-slate-100 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-bold text-slate-800 flex items-center gap-2">
-                <Users className="w-5 h-5 text-emerald-600" />
-                قائمة العملاء ({filteredCustomers.length})
-              </span>
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value as 'debt_desc' | 'name_asc')}
-                className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-slate-50"
-              >
-                <option value="debt_desc">الترتيب: الأعلى مديونية</option>
-                <option value="name_asc">الترتيب: أبجدي</option>
-              </select>
-            </div>
-
+        <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
+          <div className="p-4 border-b border-slate-100 space-y-2.5">
+            <h3 className="font-bold text-slate-800 text-sm flex items-center gap-2">
+              <Users className="w-4 h-4 text-emerald-600" />
+              العملاء ({paginatedCustomers.totalItems})
+            </h3>
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
-                placeholder="ابحث باسم العميل أو رقم الموبايل..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="w-full pr-9 pl-3 py-2.5 text-sm border border-slate-300 rounded-xl bg-slate-50 focus:bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  paginatedCustomers.setPage(1);
+                }}
+                placeholder="بحث بالاسم أو رقم الهاتف..."
+                className="w-full pr-9 pl-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none"
               />
             </div>
+          </div>
 
-            {/* أزرار الفلترة السريعة */}
-            <div className="flex flex-wrap gap-1.5">
-              {(
-                [
-                  { id: 'all', label: 'الكل' },
-                  { id: 'indebted', label: 'عليهم مديونية' },
-                  { id: 'near_limit', label: 'قرب/تجاوز الحد' },
-                  { id: 'settled', label: 'خالص (0)' },
-                ] as { id: CustomerFilter; label: string }[]
-              ).map((tab) => (
+          <div className="divide-y divide-slate-100 flex-1 overflow-y-auto">
+            {paginatedCustomers.items.map((c) => {
+              const debt = debtSummary.debtByCustomer[c.id] ?? 0;
+              const isSelected = c.id === effectiveCustomerId;
+
+              return (
                 <button
-                  key={tab.id}
+                  key={c.id}
                   type="button"
-                  onClick={() => setFilter(tab.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                    filter === tab.id
-                      ? 'bg-slate-800 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  onClick={() => {
+                    setSelectedCustomerId(c.id);
+                    paginatedLedger.setPage(1);
+                  }}
+                  style={{ contentVisibility: 'auto' }}
+                  className={`w-full text-right p-3.5 transition hover:bg-slate-50 flex items-center justify-between ${
+                    isSelected ? 'bg-emerald-50/70 border-r-4 border-emerald-600' : ''
                   }`}
                 >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="divide-y divide-slate-100 max-h-130 overflow-y-auto">
-            {filteredCustomers.length === 0 ? (
-              <p className="text-sm text-slate-400 py-12 text-center">
-                لا يوجد عملاء مطابقون للبحث
-              </p>
-            ) : (
-              filteredCustomers.map((c) => {
-                const debt = debtByCustomer[c.id] ?? 0;
-                const isSelected = selectedCustomerId === c.id;
-                const ratio =
-                  c.credit_limit_piasters > 0
-                    ? Math.min(100, Math.round((debt / c.credit_limit_piasters) * 100))
-                    : 0;
-
-                return (
-                  <div
-                    key={c.id}
-                    onClick={() => {
-                      setSelectedCustomerId(c.id);
-                      setEditingCustomer(false);
-                    }}
-                    className={`p-4 cursor-pointer transition hover:bg-slate-50 ${
-                      isSelected ? 'bg-emerald-50/70 border-r-4 border-emerald-600' : ''
+                  <div>
+                    <p className="font-bold text-xs text-slate-800">{c.name}</p>
+                    <p className="text-[11px] text-slate-400">{c.phone || 'بدون هاتف'}</p>
+                  </div>
+                  <span
+                    className={`text-xs font-extrabold ${
+                      debt > 0 ? 'text-amber-600' : 'text-emerald-700'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="font-bold text-slate-800 text-sm">{c.name}</p>
-                        <p className="text-xs text-slate-500 mt-0.5">{c.phone}</p>
-                        {c.notes && <p className="text-[11px] text-slate-400 mt-0.5">{c.notes}</p>}
-                      </div>
-                      <div className="text-left">
-                        <p
-                          className={`font-extrabold text-base ${
-                            debt > 0 ? 'text-rose-600' : 'text-emerald-600'
-                          }`}
-                        >
-                          {formatMoney(debt)} {settings.currencyLabel}
-                        </p>
-                        <p className="text-[11px] text-slate-400">
-                          الحد: {formatMoney(c.credit_limit_piasters)}
-                        </p>
-                      </div>
-                    </div>
-
-                    {debt > 0 && c.credit_limit_piasters > 0 && (
-                      <div className="mt-2.5">
-                        <div className="w-full h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${
-                              ratio >= 90
-                                ? 'bg-rose-600'
-                                : ratio >= 75
-                                  ? 'bg-amber-500'
-                                  : 'bg-emerald-500'
-                            }`}
-                            style={{ width: `${ratio}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
+                    {formatMoney(Math.max(0, debt))} {settings.currencyLabel}
+                  </span>
+                </button>
+              );
+            })}
           </div>
+
+          <PaginationBar
+            compact
+            page={paginatedCustomers.page}
+            totalPages={paginatedCustomers.totalPages}
+            totalItems={paginatedCustomers.totalItems}
+            pageSize={paginatedCustomers.pageSize}
+            onPageChange={paginatedCustomers.setPage}
+          />
         </div>
 
-        {/* لوحة كشف الحساب والتحصيل التفصيلية */}
-        <div className="lg:col-span-6 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+        <div className="lg:col-span-8 space-y-5">
           {!activeCustomer ? (
-            <div className="py-20 text-center text-slate-400">
-              <FileText className="w-12 h-12 mx-auto mb-2 opacity-40" />
-              <p className="text-sm font-semibold">
-                اختر عميلاً من القائمة لعرض كشف الحساب والتحصيل
-              </p>
+            <div className="bg-white p-16 rounded-2xl border border-slate-200 text-center text-slate-400 text-sm">
+              اختر عميلاً لعرض كشف حسابه
             </div>
           ) : (
             <>
-              {/* رأس بطاقة العميل */}
-              <div className="pb-3 border-b border-slate-100 flex flex-wrap items-start justify-between gap-3">
+              <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className="font-extrabold text-lg text-slate-800">{activeCustomer.name}</h3>
-                    <button
-                      type="button"
-                      onClick={() => startEditCustomer(activeCustomer)}
-                      className="text-slate-400 hover:text-slate-700 p-1 rounded-lg"
-                      title="تعديل بيانات العميل وسقف الدين"
-                    >
-                      <Edit3 className="w-4 h-4" />
-                    </button>
-                  </div>
-                  <p className="text-xs text-slate-500">{activeCustomer.phone}</p>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleWhatsAppReminder(activeCustomer, activeCustomerDebt)}
-                    className="px-3 py-2 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold flex items-center gap-1.5 border border-emerald-200"
-                  >
-                    <MessageCircle className="w-4 h-4" />
-                    تذكير واتساب
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => window.print()}
-                    className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5"
-                  >
-                    <Printer className="w-4 h-4" />
-                    طباعة الكشف
-                  </button>
-                </div>
-              </div>
-
-              {/* نموذج تعديل بيانات العميل */}
-              {editingCustomer && (
-                <form
-                  onSubmit={handleSaveEditCustomer}
-                  className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
-                >
-                  <p className="text-xs font-bold text-slate-700">
-                    تعديل بيانات العميل وسقف الائتمان
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <input
-                      type="text"
-                      required
-                      value={editName}
-                      onChange={(e) => setEditName(e.target.value)}
-                      className="p-2 text-xs rounded-lg border border-slate-300 bg-white"
-                      placeholder="الاسم"
-                    />
-                    <input
-                      type="tel"
-                      required
-                      value={editPhone}
-                      onChange={(e) => setEditPhone(e.target.value)}
-                      className="p-2 text-xs rounded-lg border border-slate-300 bg-white"
-                      placeholder="الموبايل"
-                    />
-                    <input
-                      type="number"
-                      required
-                      value={editLimit}
-                      onChange={(e) => setEditLimit(e.target.value)}
-                      className="p-2 text-xs rounded-lg border border-slate-300 bg-white"
-                      placeholder="سقف الدين"
-                    />
-                    <input
-                      type="text"
-                      value={editNotes}
-                      onChange={(e) => setEditNotes(e.target.value)}
-                      className="p-2 text-xs rounded-lg border border-slate-300 bg-white"
-                      placeholder="ملاحظات"
-                    />
-                  </div>
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setEditingCustomer(false)}
-                      className="px-3 py-1.5 text-xs text-slate-600"
-                    >
-                      إلغاء
-                    </button>
-                    <button
-                      type="submit"
-                      className="px-4 py-1.5 text-xs font-bold bg-slate-800 text-white rounded-lg"
-                    >
-                      حفظ التعديلات
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {/* شريط المديونية وسقف الدين */}
-              <div className="p-4 rounded-xl bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <p className="text-xs text-slate-400">المديونية الحالية المستحقة</p>
-                  <p className="text-2xl font-extrabold mt-0.5">
-                    {formatMoney(activeCustomerDebt)}{' '}
-                    <span className="text-xs font-normal text-slate-300">
-                      {settings.currencyLabel}
-                    </span>
-                  </p>
-                </div>
-                <div className="text-left">
-                  <p className="text-xs text-slate-400">المتاح من سقف الدين</p>
-                  <p className="text-sm font-bold text-emerald-400 mt-0.5">
-                    {formatMoney(
-                      Math.max(0, activeCustomer.credit_limit_piasters - activeCustomerDebt),
-                    )}{' '}
+                  <h3 className="font-extrabold text-base text-slate-800">{activeCustomer.name}</h3>
+                  <p className="text-xs text-slate-500">
+                    سقف الائتمان: {formatMoney(activeCustomer.credit_limit_piasters)}{' '}
                     {settings.currencyLabel}
                   </p>
                 </div>
+
+                <div className="bg-slate-900 text-white px-4 py-3 rounded-xl">
+                  <span className="text-[11px] text-slate-300 block">المديونية الحالية</span>
+                  <span className="text-xl font-extrabold text-amber-400">
+                    {formatMoney(Math.max(0, activeDebt))} {settings.currencyLabel}
+                  </span>
+                </div>
               </div>
 
-              {/* نموذج تسجيل سداد أو قيد مديونية */}
-              <form
-                onSubmit={handleRecordLedgerEntry}
-                className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex gap-1.5">
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h4 className="font-bold text-xs text-slate-800">تسجيل تحصيل دفعة من العميل</h4>
+                  {activeDebt > 0 && (
                     <button
                       type="button"
-                      onClick={() => setLedgerAction('credit')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 ${
-                        ledgerAction === 'credit'
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-white text-slate-600 border border-slate-300'
-                      }`}
+                      onClick={() => setPayAmountInput((activeDebt / 100).toFixed(2))}
+                      className="text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg"
                     >
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      تسجيل سداد (قبض)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setLedgerAction('debit')}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 ${
-                        ledgerAction === 'debit'
-                          ? 'bg-rose-600 text-white'
-                          : 'bg-white text-slate-600 border border-slate-300'
-                      }`}
-                    >
-                      <PlusCircle className="w-3.5 h-3.5" />
-                      إضافة رصيد سابق
-                    </button>
-                  </div>
-
-                  {activeCustomerDebt > 0 && (
-                    <button
-                      type="button"
-                      onClick={handleSettleFullDebt}
-                      className="text-xs font-bold text-indigo-600 hover:underline"
-                    >
-                      سداد كامل المديونية ({formatMoney(activeCustomerDebt)})
+                      تحصيل كامل المديونية ({formatMoney(activeDebt)})
                     </button>
                   )}
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                <form
+                  onSubmit={handleCollectPayment}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-2"
+                >
                   <input
                     type="number"
                     step="0.01"
                     required
                     placeholder={`المبلغ (${settings.currencyLabel})`}
-                    value={amountInput}
-                    onChange={(e) => setAmountInput(e.target.value)}
-                    className="p-2.5 rounded-xl border border-slate-300 bg-white text-sm"
+                    value={payAmountInput}
+                    onChange={(e) => setPayAmountInput(e.target.value)}
+                    className="sm:col-span-4 p-2.5 rounded-xl border border-slate-300 text-xs"
                   />
                   <input
                     type="text"
-                    placeholder="بيان / ملاحظة (اختياري)"
-                    value={entryNote}
-                    onChange={(e) => setEntryNote(e.target.value)}
-                    className="p-2.5 rounded-xl border border-slate-300 bg-white text-sm"
+                    placeholder="ملاحظة..."
+                    value={payNote}
+                    onChange={(e) => setPayNote(e.target.value)}
+                    className="sm:col-span-5 p-2.5 rounded-xl border border-slate-300 text-xs"
                   />
                   <button
                     type="submit"
-                    className={`py-2.5 px-4 rounded-xl text-white font-bold text-xs ${
-                      ledgerAction === 'credit'
-                        ? 'bg-emerald-600 hover:bg-emerald-700'
-                        : 'bg-rose-600 hover:bg-rose-700'
-                    }`}
+                    className="sm:col-span-3 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1"
                   >
-                    {ledgerAction === 'credit' ? 'اعتماد السداد' : 'إضافة للحساب'}
+                    <Banknote className="w-4 h-4" />
+                    تحصيل
                   </button>
-                </div>
-              </form>
-
-              {/* فلتر حركات كشف الحساب */}
-              <div className="flex items-center justify-between pt-1">
-                <span className="text-xs font-bold text-slate-600">سجل الحركات والفواتير</span>
-                <div className="flex gap-1">
-                  {(
-                    [
-                      { id: 'all', label: 'الكل' },
-                      { id: 'debit', label: 'مسحوبات آجل' },
-                      { id: 'credit', label: 'سدادات' },
-                    ] as { id: 'all' | 'debit' | 'credit'; label: string }[]
-                  ).map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setLedgerFilter(f.id)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold ${
-                        ledgerFilter === f.id
-                          ? 'bg-slate-800 text-white'
-                          : 'bg-slate-100 text-slate-600'
-                      }`}
-                    >
-                      {f.label}
-                    </button>
-                  ))}
-                </div>
+                </form>
               </div>
 
-              {/* قائمة الحركات مع إمكانية فتح تفاصيل الفاتورة */}
-              <div className="space-y-2 max-h-72 overflow-y-auto pl-1">
-                {activeCustomerLedger.length === 0 ? (
-                  <p className="text-xs text-slate-400 py-8 text-center">لا توجد حركات مسجلة</p>
-                ) : (
-                  activeCustomerLedger.map((entry) => {
-                    const salePrefix = extractSalePrefix(entry.note);
-                    const matchingItems = salePrefix
-                      ? saleItems.filter((si) => si.sale_id.toLowerCase().startsWith(salePrefix))
-                      : [];
-                    const isExpanded = expandedSaleId === entry.id;
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800 flex items-center gap-2">
+                  <Receipt className="w-4 h-4 text-slate-600" />
+                  كشف حساب العميل ({paginatedLedger.totalItems})
+                </div>
 
-                    return (
-                      <div
-                        key={entry.id}
-                        className="p-3 rounded-xl border border-slate-200/80 bg-slate-50/70 text-xs"
-                      >
-                        <div className="flex items-center justify-between">
-                          <div>
-                            <p className="font-bold text-slate-800 flex items-center gap-1.5">
-                              {entry.note}
-                              {matchingItems.length > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => setExpandedSaleId(isExpanded ? null : entry.id)}
-                                  className="text-indigo-600 hover:underline inline-flex items-center gap-0.5 text-[11px]"
-                                >
-                                  (الأصناف)
-                                  {isExpanded ? (
-                                    <ChevronUp className="w-3.5 h-3.5" />
-                                  ) : (
-                                    <ChevronDown className="w-3.5 h-3.5" />
-                                  )}
-                                </button>
-                              )}
-                            </p>
-                            <p className="text-slate-400 mt-0.5">
-                              {new Date(entry.created_at).toLocaleString('ar-EG')}
-                            </p>
-                          </div>
-                          <span
-                            className={`font-extrabold text-sm ${
-                              entry.type === 'debit' ? 'text-rose-600' : 'text-emerald-600'
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs text-right">
+                    <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                      <tr>
+                        <th className="p-3">التاريخ</th>
+                        <th className="p-3">النوع</th>
+                        <th className="p-3">البيان</th>
+                        <th className="p-3">المبلغ</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {paginatedLedger.items.map((entry) => (
+                        <tr key={entry.id} style={{ contentVisibility: 'auto' }}>
+                          <td className="p-3 text-slate-500">
+                            {new Date(entry.created_at).toLocaleString('ar-EG')}
+                          </td>
+                          <td className="p-3">
+                            <span
+                              className={`px-2 py-0.5 rounded-full font-bold ${
+                                entry.type === 'debit'
+                                  ? 'bg-amber-50 text-amber-700'
+                                  : 'bg-emerald-50 text-emerald-700'
+                              }`}
+                            >
+                              {entry.type === 'debit' ? 'فاتورة آجلة' : 'سداد / مرتجع'}
+                            </span>
+                          </td>
+                          <td className="p-3 text-slate-700">{entry.note}</td>
+                          <td
+                            className={`p-3 font-extrabold ${
+                              entry.type === 'debit' ? 'text-amber-600' : 'text-emerald-700'
                             }`}
                           >
                             {entry.type === 'debit' ? '+' : '-'}
                             {formatMoney(entry.amount_piasters)} {settings.currencyLabel}
-                          </span>
-                        </div>
-
-                        {isExpanded && matchingItems.length > 0 && (
-                          <div className="mt-2 pt-2 border-t border-slate-200 space-y-1 text-[11px] text-slate-600">
-                            {matchingItems.map((si) => (
-                              <div key={si.id} className="flex justify-between">
-                                <span>
-                                  {si.product_name} × {si.qty}
-                                </span>
-                                <span className="font-semibold">
-                                  {formatMoney(si.price_piasters * si.qty)} {settings.currencyLabel}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {activeCustomerDebt > activeCustomer.credit_limit_piasters && (
-                <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
-                  <span>تنبيه: العميل متجاوز لسقف الائتمان المسموح به حالياً.</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
-              )}
+
+                <PaginationBar
+                  page={paginatedLedger.page}
+                  totalPages={paginatedLedger.totalPages}
+                  totalItems={paginatedLedger.totalItems}
+                  pageSize={paginatedLedger.pageSize}
+                  onPageChange={paginatedLedger.setPage}
+                  onPageSizeChange={paginatedLedger.setPageSize}
+                />
+              </div>
             </>
           )}
         </div>
       </div>
+
+      {addModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-extrabold text-slate-800">إضافة عميل جديد</h3>
+              <button
+                type="button"
+                onClick={() => setAddModalOpen(false)}
+                className="text-slate-400"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleAddCustomer} className="space-y-3 text-xs">
+              <input
+                type="text"
+                required
+                placeholder="اسم العميل *"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-300"
+              />
+              <input
+                type="tel"
+                placeholder="رقم الهاتف"
+                value={newPhone}
+                onChange={(e) => setNewPhone(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-300"
+              />
+              <input
+                type="number"
+                step="0.01"
+                placeholder={`سقف الائتمان (${settings.currencyLabel})`}
+                value={newLimitInput}
+                onChange={(e) => setNewLimitInput(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-300"
+              />
+              <input
+                type="text"
+                placeholder="ملاحظات"
+                value={newNotes}
+                onChange={(e) => setNewNotes(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-300"
+              />
+              <button
+                type="submit"
+                className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm"
+              >
+                حفظ بيانات العميل
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

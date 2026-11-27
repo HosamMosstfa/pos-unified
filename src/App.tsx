@@ -1,18 +1,52 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, lazy, Suspense } from 'react';
 import { AuthProvider } from './features/auth/AuthContext';
 import { SettingsProvider } from './features/settings/SettingsContext';
 import { AppShell, type ActiveTab } from './shared/components/AppShell';
-import { CommandPaletteModal } from './shared/components/CommandPaletteModal';
-import { SettingsModal } from './shared/components/SettingsModal';
 import { PosPage } from './features/pos/PosPage';
-import { ReturnsExchangePage } from './features/returns/ReturnsExchangePage';
-import { ProductsPage } from './features/products/ProductsPage';
-import { InventoryPage } from './features/inventory/InventoryPage';
-import { SuppliersPurchasesPage } from './features/suppliers/SuppliersPurchasesPage';
-import { CustomersPage } from './features/customers/CustomersPage';
-import { ShiftsReportsPage } from './features/shifts-reports/ShiftsReportsPage';
 import { seedInitialArabicData } from './infrastructure/db/dexie';
 import { flushOutbox } from './infrastructure/sync/outboxService';
+
+// تحميل كسول (Lazy Loading) للشاشات الثانوية لفتح شاشة الكاشير في أقل من 100 مللي ثانية
+const ReturnsExchangePage = lazy(() =>
+  import('./features/returns/ReturnsExchangePage').then((m) => ({
+    default: m.ReturnsExchangePage,
+  })),
+);
+const ProductsPage = lazy(() =>
+  import('./features/products/ProductsPage').then((m) => ({ default: m.ProductsPage })),
+);
+const InventoryPage = lazy(() =>
+  import('./features/inventory/InventoryPage').then((m) => ({ default: m.InventoryPage })),
+);
+const SuppliersPurchasesPage = lazy(() =>
+  import('./features/suppliers/SuppliersPurchasesPage').then((m) => ({
+    default: m.SuppliersPurchasesPage,
+  })),
+);
+const CustomersPage = lazy(() =>
+  import('./features/customers/CustomersPage').then((m) => ({ default: m.CustomersPage })),
+);
+const ShiftsReportsPage = lazy(() =>
+  import('./features/shifts-reports/ShiftsReportsPage').then((m) => ({
+    default: m.ShiftsReportsPage,
+  })),
+);
+const CommandPaletteModal = lazy(() =>
+  import('./shared/components/CommandPaletteModal').then((m) => ({
+    default: m.CommandPaletteModal,
+  })),
+);
+const SettingsModal = lazy(() =>
+  import('./shared/components/SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
+
+function TabLoadingFallback() {
+  return (
+    <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center text-xs font-bold text-slate-400 animate-pulse">
+      جاري تجهيز الشاشة...
+    </div>
+  );
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('pos');
@@ -31,7 +65,7 @@ export function App() {
     window.addEventListener('online', handleOnline);
     const interval = setInterval(() => {
       if (!offlineSimulated) void flushOutbox(false);
-    }, 10000);
+    }, 15000);
 
     return () => {
       window.removeEventListener('online', handleOnline);
@@ -93,38 +127,49 @@ export function App() {
           onOpenSettings={() => setSettingsOpen(true)}
         >
           {activeTab === 'pos' && <PosPage offlineSimulated={offlineSimulated} />}
-          {activeTab === 'returns' && (
-            <ReturnsExchangePage
-              offlineSimulated={offlineSimulated}
-              preselectedSaleId={preselectedSaleId}
-            />
-          )}
-          {activeTab === 'products' && <ProductsPage />}
-          {activeTab === 'inventory' && <InventoryPage />}
-          {activeTab === 'suppliers' && (
-            <SuppliersPurchasesPage offlineSimulated={offlineSimulated} />
-          )}
-          {activeTab === 'customers' && (
-            <CustomersPage preselectedCustomerId={preselectedCustomerId} />
-          )}
-          {activeTab === 'reports' && (
-            <ShiftsReportsPage
-              onOpenReturnForSale={(saleId) => {
-                setPreselectedSaleId(saleId);
-                setActiveTab('returns');
-              }}
-            />
-          )}
+
+          <Suspense fallback={<TabLoadingFallback />}>
+            {activeTab === 'returns' && (
+              <ReturnsExchangePage
+                offlineSimulated={offlineSimulated}
+                preselectedSaleId={preselectedSaleId}
+              />
+            )}
+            {activeTab === 'products' && <ProductsPage />}
+            {activeTab === 'inventory' && <InventoryPage />}
+            {activeTab === 'suppliers' && (
+              <SuppliersPurchasesPage offlineSimulated={offlineSimulated} />
+            )}
+            {activeTab === 'customers' && (
+              <CustomersPage preselectedCustomerId={preselectedCustomerId} />
+            )}
+            {activeTab === 'reports' && (
+              <ShiftsReportsPage
+                onOpenReturnForSale={(saleId) => {
+                  setPreselectedSaleId(saleId);
+                  setActiveTab('returns');
+                }}
+              />
+            )}
+          </Suspense>
         </AppShell>
 
-        <CommandPaletteModal
-          open={commandOpen}
-          onClose={() => setCommandOpen(false)}
-          onNavigate={handleNavigate}
-          onOpenSettings={() => setSettingsOpen(true)}
-        />
+        {commandOpen && (
+          <Suspense fallback={null}>
+            <CommandPaletteModal
+              open={commandOpen}
+              onClose={() => setCommandOpen(false)}
+              onNavigate={handleNavigate}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          </Suspense>
+        )}
 
-        <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+        {settingsOpen && (
+          <Suspense fallback={null}>
+            <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+          </Suspense>
+        )}
       </SettingsProvider>
     </AuthProvider>
   );

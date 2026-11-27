@@ -1,12 +1,12 @@
 import { useEffect, useState, lazy, Suspense } from 'react';
 import { AuthProvider } from './features/auth/AuthContext';
+import { useAuth } from './features/auth/auth-context';
 import { SettingsProvider } from './features/settings/SettingsContext';
 import { AppShell, type ActiveTab } from './shared/components/AppShell';
 import { PosPage } from './features/pos/PosPage';
 import { seedInitialArabicData } from './infrastructure/db/dexie';
-import { flushOutbox } from './infrastructure/sync/outboxService';
+import { flushOutbox, pullDeltaFromSupabase } from './infrastructure/sync/outboxService';
 
-// تحميل كسول (Lazy Loading) للشاشات الثانوية لفتح شاشة الكاشير في أقل من 100 مللي ثانية
 const ReturnsExchangePage = lazy(() =>
   import('./features/returns/ReturnsExchangePage').then((m) => ({
     default: m.ReturnsExchangePage,
@@ -48,7 +48,8 @@ function TabLoadingFallback() {
   );
 }
 
-export function App() {
+function MainWorkspace() {
+  const { storeId } = useAuth();
   const [activeTab, setActiveTab] = useState<ActiveTab>('pos');
   const [offlineSimulated, setOfflineSimulated] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -57,21 +58,26 @@ export function App() {
   const [preselectedSaleId, setPreselectedSaleId] = useState<string | null>(null);
 
   useEffect(() => {
-    void seedInitialArabicData();
+    void seedInitialArabicData(storeId);
+    void flushOutbox(offlineSimulated).then(() => pullDeltaFromSupabase(storeId, offlineSimulated));
 
     const handleOnline = () => {
-      if (!offlineSimulated) void flushOutbox(false);
+      if (!offlineSimulated) {
+        void flushOutbox(false).then(() => pullDeltaFromSupabase(storeId, false));
+      }
     };
     window.addEventListener('online', handleOnline);
     const interval = setInterval(() => {
-      if (!offlineSimulated) void flushOutbox(false);
+      if (!offlineSimulated) {
+        void flushOutbox(false).then(() => pullDeltaFromSupabase(storeId, false));
+      }
     }, 15000);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       clearInterval(interval);
     };
-  }, [offlineSimulated]);
+  }, [storeId, offlineSimulated]);
 
   useEffect(() => {
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
@@ -116,60 +122,68 @@ export function App() {
   };
 
   return (
+    <>
+      <AppShell
+        activeTab={activeTab}
+        setActiveTab={(tab) => handleNavigate(tab)}
+        offlineSimulated={offlineSimulated}
+        setOfflineSimulated={setOfflineSimulated}
+        onOpenCommandPalette={() => setCommandOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+      >
+        {activeTab === 'pos' && <PosPage offlineSimulated={offlineSimulated} />}
+
+        <Suspense fallback={<TabLoadingFallback />}>
+          {activeTab === 'returns' && (
+            <ReturnsExchangePage
+              offlineSimulated={offlineSimulated}
+              preselectedSaleId={preselectedSaleId}
+            />
+          )}
+          {activeTab === 'products' && <ProductsPage />}
+          {activeTab === 'inventory' && <InventoryPage />}
+          {activeTab === 'suppliers' && (
+            <SuppliersPurchasesPage offlineSimulated={offlineSimulated} />
+          )}
+          {activeTab === 'customers' && (
+            <CustomersPage preselectedCustomerId={preselectedCustomerId} />
+          )}
+          {activeTab === 'reports' && (
+            <ShiftsReportsPage
+              onOpenReturnForSale={(saleId) => {
+                setPreselectedSaleId(saleId);
+                setActiveTab('returns');
+              }}
+            />
+          )}
+        </Suspense>
+      </AppShell>
+
+      {commandOpen && (
+        <Suspense fallback={null}>
+          <CommandPaletteModal
+            open={commandOpen}
+            onClose={() => setCommandOpen(false)}
+            onNavigate={handleNavigate}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
+        </Suspense>
+      )}
+
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+        </Suspense>
+      )}
+    </>
+  );
+}
+
+export function App() {
+  return (
     <AuthProvider>
       <SettingsProvider>
-        <AppShell
-          activeTab={activeTab}
-          setActiveTab={(tab) => handleNavigate(tab)}
-          offlineSimulated={offlineSimulated}
-          setOfflineSimulated={setOfflineSimulated}
-          onOpenCommandPalette={() => setCommandOpen(true)}
-          onOpenSettings={() => setSettingsOpen(true)}
-        >
-          {activeTab === 'pos' && <PosPage offlineSimulated={offlineSimulated} />}
-
-          <Suspense fallback={<TabLoadingFallback />}>
-            {activeTab === 'returns' && (
-              <ReturnsExchangePage
-                offlineSimulated={offlineSimulated}
-                preselectedSaleId={preselectedSaleId}
-              />
-            )}
-            {activeTab === 'products' && <ProductsPage />}
-            {activeTab === 'inventory' && <InventoryPage />}
-            {activeTab === 'suppliers' && (
-              <SuppliersPurchasesPage offlineSimulated={offlineSimulated} />
-            )}
-            {activeTab === 'customers' && (
-              <CustomersPage preselectedCustomerId={preselectedCustomerId} />
-            )}
-            {activeTab === 'reports' && (
-              <ShiftsReportsPage
-                onOpenReturnForSale={(saleId) => {
-                  setPreselectedSaleId(saleId);
-                  setActiveTab('returns');
-                }}
-              />
-            )}
-          </Suspense>
-        </AppShell>
-
-        {commandOpen && (
-          <Suspense fallback={null}>
-            <CommandPaletteModal
-              open={commandOpen}
-              onClose={() => setCommandOpen(false)}
-              onNavigate={handleNavigate}
-              onOpenSettings={() => setSettingsOpen(true)}
-            />
-          </Suspense>
-        )}
-
-        {settingsOpen && (
-          <Suspense fallback={null}>
-            <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-          </Suspense>
-        )}
+        <MainWorkspace />
       </SettingsProvider>
     </AuthProvider>
   );

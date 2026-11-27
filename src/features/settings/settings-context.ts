@@ -4,7 +4,7 @@ import type { StoreSettings } from '../../core/types';
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   customStoreName: '',
   storePhone: '01000000000',
-  storeAddress: 'الشارع الرئيسي - بجوار المسجد الكبير',
+  storeAddress: 'الشارع الرئيسي - أسيوط',
   receiptFooter: 'شكراً لتسوقكم معنا — البضاعة المباعة ترد وتستبدل خلال 14 يوماً',
   currencyLabel: 'ج.م',
   defaultCreditLimit: 500,
@@ -12,6 +12,14 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   touchLargeMode: false,
   showQuickProducts: true,
   allowCashierShiftSummary: true,
+  managerPinHash: '',
+  requireShiftBeforeSale: false,
+  scaleBarcodePrefix: '20',
+  taxNumber: '',
+  vatPercent: 0,
+  vatIncludedInPrice: true,
+  blindShiftClose: true,
+  enableWholesaleAutoPrice: true,
 };
 
 export interface SettingsContextValue {

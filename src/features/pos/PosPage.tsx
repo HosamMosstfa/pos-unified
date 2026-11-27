@@ -1,4 +1,4 @@
-import { useState, useMemo, useRef, type FormEvent } from 'react';
+import { useState, useMemo, useRef, useCallback, useEffect, type FormEvent } from 'react';
 import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
@@ -8,12 +8,20 @@ import {
   Minus,
   Trash2,
   Banknote,
+  CreditCard,
   UserCheck,
+  Split,
   Printer,
   CheckCircle2,
   AlertCircle,
   ShoppingBag,
   Percent,
+  PauseCircle,
+  PlayCircle,
+  KeyRound,
+  Layers,
+  LayoutGrid,
+  X,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import {
@@ -21,7 +29,11 @@ import {
   getSingleProductStock,
   getCustomerDebt,
 } from '../../infrastructure/db/aggregators';
+import { useBarcodeScanner } from '../../infrastructure/hardware/useBarcodeScanner';
+import { Receipt80mm } from '../../infrastructure/print/Receipt80mm';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
+import { verifyManagerPin, recordAuditLog } from '../../core/security';
+import { calculateVatPiasters } from '../../core/taxAndQr';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
@@ -35,6 +47,7 @@ import type {
   Payment,
   CustomerLedgerEntry,
   Customer,
+  HeldCart,
 } from '../../core/types';
 import { formatMoney, toPiasters } from '../../core/money';
 
@@ -43,18 +56,30 @@ interface PosPageProps {
 }
 
 export function PosPage({ offlineSimulated }: PosPageProps) {
-  const { storeId, storeName } = useAuth();
+  const { storeId, storeName, role, userName } = useAuth();
   const { settings, playBeep } = useSettings();
 
   const barcodeInputRef = useRef<HTMLInputElement>(null);
   const [barcodeQuery, setBarcodeQuery] = useState('');
   const [catalogSearch, setCatalogSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
+  const [mobilePane, setMobilePane] = useState<'catalog' | 'cart'>('catalog');
 
   const [cart, setCart] = useState<CartItem[]>([]);
   const [discountInput, setDiscountInput] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'credit'>('cash');
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'card' | 'credit' | 'split'>('cash');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
+  const [tenderedInput, setTenderedInput] = useState('');
+
+  const [splitCashInput, setSplitCashInput] = useState('');
+  const [splitCardInput, setSplitCardInput] = useState('');
+  const [splitCreditInput, setSplitCreditInput] = useState('');
+
+  const [heldModalOpen, setHeldModalOpen] = useState(false);
+  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [pinInput, setPinInput] = useState('');
+  const [pendingPrintAfterPin, setPendingPrintAfterPin] = useState(false);
+
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
   );
@@ -62,9 +87,14 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     sale: Sale;
     items: SaleItem[];
     customerName?: string;
+    tenderedPiasters?: number;
+    changePiasters?: number;
   } | null>(null);
 
-  // استخراج التصنيفات المتاحة بمؤشر خفيف
+  useEffect(() => {
+    document.documentElement.classList.toggle('touch-large', Boolean(settings.touchLargeMode));
+  }, [settings.touchLargeMode]);
+
   const categories = useLiveQuery(
     async () => {
       const set = new Set<string>();
@@ -80,9 +110,19 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     [] as string[],
   );
 
-  // Pagination مفهرس لكتالوج الكاشير (12 صنف في الصفحة فقط)
+  const heldCarts = useLiveQuery(
+    () =>
+      db.held_carts
+        .where('[store_id+created_at]')
+        .between([storeId, Dexie.minKey], [storeId, Dexie.maxKey])
+        .reverse()
+        .toArray(),
+    [storeId],
+    [] as HeldCart[],
+  );
+
   const paginatedCatalog = usePaginatedDexie<Product>({
-    pageSize: 12,
+    pageSize: 16,
     searchQuery: catalogSearch,
     deps: [storeId, selectedCategory],
     countTotal: () => {
@@ -132,14 +172,15 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           (p) =>
             p.is_active !== false &&
             (selectedCategory === 'ALL' || p.category === selectedCategory) &&
-            (p.name.toLowerCase().includes(lower) || p.barcode.includes(lower)),
+            (p.name.toLowerCase().includes(lower) ||
+              p.barcode.includes(lower) ||
+              (p.pack_barcode ?? '').includes(lower)),
         )
         .limit(120)
         .toArray();
     },
   });
 
-  // حساب المخزون للـ 12 صنف المعروضة في الصفحة الحالية فقط
   const visibleStockMap = useLiveQuery(
     () =>
       getStockMapForProductIds(
@@ -150,10 +191,9 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     {} as Record<string, number>,
   );
 
-  // تحميل العملاء عند اختيار الدفع الآجل فقط
   const customersList = useLiveQuery(
     () =>
-      paymentMethod === 'credit'
+      paymentMethod === 'credit' || paymentMethod === 'split'
         ? db.customers
             .where('[store_id+name]')
             .between([storeId, Dexie.minKey], [storeId, Dexie.maxKey])
@@ -168,59 +208,185 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     [storeId],
   );
 
-  const addToCart = (product: Product) => {
-    playBeep();
-    setFeedback(null);
-    setCart((prev) => {
-      const existing = prev.find((i) => i.product.id === product.id);
-      if (existing) {
-        return prev.map((i) => (i.product.id === product.id ? { ...i, qty: i.qty + 1 } : i));
+  const resolveLinePricing = useCallback(
+    (
+      baseProduct: Product,
+      nextQty: number,
+      packOverridePrice?: number,
+    ): { effectivePrice: number; isWholesaleApplied: boolean } => {
+      if (typeof packOverridePrice === 'number' && packOverridePrice > 0) {
+        return { effectivePrice: packOverridePrice, isWholesaleApplied: true };
       }
-      return [...prev, { product, qty: 1 }];
-    });
-  };
+      if (
+        settings.enableWholesaleAutoPrice &&
+        baseProduct.wholesale_price_piasters &&
+        baseProduct.wholesale_price_piasters > 0 &&
+        baseProduct.wholesale_min_qty &&
+        nextQty >= baseProduct.wholesale_min_qty
+      ) {
+        return { effectivePrice: baseProduct.wholesale_price_piasters, isWholesaleApplied: true };
+      }
+      return { effectivePrice: baseProduct.price_piasters, isWholesaleApplied: false };
+    },
+    [settings.enableWholesaleAutoPrice],
+  );
 
-  // مسح الباركود في زمن O(1) مباشرة عبر فهرس barcode دون لمس باقي الجدول
+  const addToCart = useCallback(
+    (product: Product, qtyToAdd = 1, packOverridePrice?: number, unitLabel?: string) => {
+      playBeep();
+      setFeedback(null);
+      setCart((prev) => {
+        const existing = prev.find((i) => i.product.id === product.id);
+        const nextQty = Number(((existing?.qty ?? 0) + qtyToAdd).toFixed(3));
+        const { effectivePrice, isWholesaleApplied } = resolveLinePricing(
+          product,
+          nextQty,
+          packOverridePrice,
+        );
+        const pricedProduct: Product = { ...product, price_piasters: effectivePrice };
+
+        if (existing) {
+          return prev.map((i) =>
+            i.product.id === product.id
+              ? {
+                  product: pricedProduct,
+                  qty: nextQty,
+                  isWholesaleApplied,
+                  unitLabel: unitLabel ?? i.unitLabel,
+                }
+              : i,
+          );
+        }
+        return [...prev, { product: pricedProduct, qty: nextQty, isWholesaleApplied, unitLabel }];
+      });
+    },
+    [playBeep, resolveLinePricing],
+  );
+
+  const processScannedCode = useCallback(
+    async (rawCode: string) => {
+      const code = rawCode.trim();
+      if (!code) return;
+
+      let lookupBarcode = code;
+      let parsedQty = 1;
+
+      const prefix = settings.scaleBarcodePrefix.trim();
+      if (prefix && code.length === 13 && code.startsWith(prefix) && /^\d+$/.test(code)) {
+        const itemPlu = code.slice(2, 7);
+        const weightGrams = parseInt(code.slice(7, 12), 10);
+        if (weightGrams > 0) {
+          lookupBarcode = itemPlu;
+          parsedQty = Number((weightGrams / 1000).toFixed(3));
+        }
+      }
+
+      let product = await db.products
+        .where('barcode')
+        .equals(lookupBarcode)
+        .filter((p) => p.store_id === storeId && p.is_active !== false)
+        .first();
+
+      let packOverridePrice: number | undefined;
+      let scannedUnitLabel: string | undefined;
+
+      if (!product) {
+        const packProduct = await db.products
+          .where('pack_barcode')
+          .equals(lookupBarcode)
+          .filter((p) => p.store_id === storeId && p.is_active !== false)
+          .first();
+
+        if (packProduct && packProduct.pack_size && packProduct.pack_size > 0) {
+          product = packProduct;
+          parsedQty = packProduct.pack_size;
+          scannedUnitLabel = packProduct.pack_name ?? 'كرتونة';
+          if (packProduct.pack_price_piasters && packProduct.pack_price_piasters > 0) {
+            packOverridePrice = Math.round(packProduct.pack_price_piasters / packProduct.pack_size);
+          }
+        }
+      }
+
+      if (!product) {
+        setFeedback({ type: 'error', text: `لا يوجد صنف مسجل بالباركود: ${lookupBarcode}` });
+        setBarcodeQuery('');
+        return;
+      }
+
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const productExpiry = product.nearest_expiry_date ?? product.expiry_date;
+      if (productExpiry && productExpiry < todayIso) {
+        setFeedback({
+          type: 'error',
+          text: `ممنوع البيع: الصنف (${product.name}) منتهي الصلاحية (${productExpiry})`,
+        });
+        setBarcodeQuery('');
+        return;
+      }
+
+      const stock = await getSingleProductStock(storeId, product.id);
+      if (stock < parsedQty) {
+        setFeedback({
+          type: 'error',
+          text: `تنبيه: رصيد (${product.name}) في المخزن (${stock}) أقل من الكمية المطلوبة`,
+        });
+      }
+
+      addToCart(product, parsedQty, packOverridePrice, scannedUnitLabel);
+      setBarcodeQuery('');
+      barcodeInputRef.current?.focus();
+    },
+    [settings.scaleBarcodePrefix, storeId, addToCart],
+  );
+
+  useBarcodeScanner((code) => {
+    void processScannedCode(code);
+  }, true);
+
   const handleBarcodeSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const code = barcodeQuery.trim();
-    if (!code) return;
+    await processScannedCode(barcodeQuery);
+  };
 
-    const product = await db.products
-      .where('barcode')
-      .equals(code)
-      .filter((p) => p.store_id === storeId && p.is_active !== false)
-      .first();
+  const updateCartQty = async (productId: string, delta: number) => {
+    const targetItem = cart.find((item) => item.product.id === productId);
+    if (!targetItem) return;
 
-    if (!product) {
-      setFeedback({ type: 'error', text: `لا يوجد صنف مسجل بالباركود: ${code}` });
-      setBarcodeQuery('');
+    const nextQty = Number((targetItem.qty + delta).toFixed(3));
+    if (nextQty <= 0) {
+      if (role === 'cashier') {
+        await recordAuditLog({
+          storeId,
+          actorRole: role,
+          actorName: userName,
+          action: 'cart_item_void',
+          entityId: productId,
+          details: `حذف الصنف (${targetItem.product.name}) كمية (${targetItem.qty}) من السلة قبل الحفظ`,
+        });
+      }
+      setCart((prev) => prev.filter((item) => item.product.id !== productId));
       return;
     }
 
-    const stock = await getSingleProductStock(storeId, product.id);
-    if (stock <= 0) {
-      setFeedback({
-        type: 'error',
-        text: `تنبيه: رصيد (${product.name}) في المخزن صفر أو سالب (${stock})`,
-      });
-    }
+    const originalProduct = (await db.products.get(productId)) ?? targetItem.product;
+    const { effectivePrice, isWholesaleApplied } = resolveLinePricing(originalProduct, nextQty);
 
-    addToCart(product);
-    setBarcodeQuery('');
-    barcodeInputRef.current?.focus();
-  };
-
-  const updateCartQty = (productId: string, delta: number) => {
     setCart((prev) =>
-      prev
-        .map((item) => (item.product.id === productId ? { ...item, qty: item.qty + delta } : item))
-        .filter((item) => item.qty > 0),
+      prev.map((item) =>
+        item.product.id === productId
+          ? {
+              ...item,
+              product: { ...originalProduct, price_piasters: effectivePrice },
+              qty: nextQty,
+              isWholesaleApplied,
+            }
+          : item,
+      ),
     );
   };
 
   const subtotalPiasters = useMemo(
-    () => cart.reduce((sum, item) => sum + item.product.price_piasters * item.qty, 0),
+    () => cart.reduce((sum, item) => sum + Math.round(item.product.price_piasters * item.qty), 0),
     [cart],
   );
 
@@ -229,306 +395,629 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     return Math.min(subtotalPiasters, raw);
   }, [discountInput, subtotalPiasters]);
 
-  const totalPiasters = Math.max(0, subtotalPiasters - discountPiasters);
+  const netAfterDiscountPiasters = Math.max(0, subtotalPiasters - discountPiasters);
 
-  const handleCheckout = async (shouldPrint: boolean) => {
+  const vatBreakdown = useMemo(
+    () =>
+      calculateVatPiasters(
+        netAfterDiscountPiasters,
+        settings.vatPercent,
+        settings.vatIncludedInPrice,
+      ),
+    [netAfterDiscountPiasters, settings.vatPercent, settings.vatIncludedInPrice],
+  );
+
+  const totalPiasters = vatBreakdown.grandTotalPiasters;
+
+  const tenderedPiasters = useMemo(
+    () => Math.max(0, toPiasters(tenderedInput || 0)),
+    [tenderedInput],
+  );
+
+  const changePiasters = useMemo(() => {
+    if (paymentMethod !== 'cash' || tenderedPiasters <= totalPiasters) return 0;
+    return tenderedPiasters - totalPiasters;
+  }, [paymentMethod, tenderedPiasters, totalPiasters]);
+
+  const splitBreakdown = useMemo(() => {
+    const cash = Math.max(0, toPiasters(splitCashInput || 0));
+    const card = Math.max(0, toPiasters(splitCardInput || 0));
+    const credit = Math.max(0, toPiasters(splitCreditInput || 0));
+    return { cash, card, credit, sum: cash + card + credit };
+  }, [splitCashInput, splitCardInput, splitCreditInput]);
+
+  const handleHoldCurrentCart = useCallback(async () => {
     if (cart.length === 0) return;
+    const held: HeldCart = {
+      id: crypto.randomUUID(),
+      store_id: storeId,
+      label: `فاتورة معلقة (${cart.length} أصناف) — ${formatMoney(totalPiasters)} ${settings.currencyLabel}`,
+      items: cart,
+      discount_input: discountInput,
+      customer_id: selectedCustomerId,
+      created_at: new Date().toISOString(),
+    };
+    await db.held_carts.put(held);
+    setCart([]);
+    setDiscountInput('');
+    setSelectedCustomerId('');
+    setTenderedInput('');
+    setMobilePane('catalog');
+    setFeedback({ type: 'success', text: 'تم تعليق الفاتورة بنجاح — يمكنك استرجاعها في أي وقت' });
+  }, [cart, storeId, totalPiasters, settings.currencyLabel, discountInput, selectedCustomerId]);
 
-    let customer: Customer | undefined;
-    if (paymentMethod === 'credit') {
-      if (!selectedCustomerId) {
-        setFeedback({ type: 'error', text: 'اختر العميل لإتمام الفاتورة الآجلة' });
-        return;
-      }
-      customer = await db.customers.get(selectedCustomerId);
-      if (!customer) {
-        setFeedback({ type: 'error', text: 'بيانات العميل غير موجودة' });
-        return;
-      }
-      const currentDebt = await getCustomerDebt(storeId, customer.id);
-      if (currentDebt + totalPiasters > customer.credit_limit_piasters) {
+  const handleResumeHeldCart = async (held: HeldCart) => {
+    setCart(held.items);
+    setDiscountInput(held.discount_input);
+    setSelectedCustomerId(held.customer_id);
+    await db.held_carts.delete(held.id);
+    setHeldModalOpen(false);
+    setMobilePane('cart');
+    setFeedback({ type: 'success', text: 'تم استرجاع الفاتورة المعلقة إلى السلة' });
+  };
+
+  const executeCheckout = useCallback(
+    async (shouldPrint: boolean, managerApproved = false) => {
+      if (cart.length === 0) return;
+
+      if (settings.requireShiftBeforeSale && !openShift) {
         setFeedback({
           type: 'error',
-          text: `الفاتورة تتجاوز سقف ائتمان العميل (${formatMoney(customer.credit_limit_piasters)} ${settings.currencyLabel})`,
+          text: 'يجب فتح وردية كاشير أولاً من تبويب (الورديات والتقارير) قبل البيع',
         });
         return;
       }
-    }
 
-    const now = new Date().toISOString();
-    const saleId = crypto.randomUUID();
+      const discountPercent =
+        subtotalPiasters > 0 ? (discountPiasters / subtotalPiasters) * 100 : 0;
+      if (role === 'cashier' && discountPercent > 15 && !managerApproved) {
+        setPendingPrintAfterPin(shouldPrint);
+        setPinInput('');
+        setPinModalOpen(true);
+        return;
+      }
 
-    const saleRecord: Sale = {
-      id: saleId,
-      store_id: storeId,
-      shift_id: openShift?.id ?? null,
-      customer_id: paymentMethod === 'credit' ? selectedCustomerId : null,
-      payment_method: paymentMethod,
-      subtotal_piasters: subtotalPiasters,
-      discount_piasters: discountPiasters,
-      total_piasters: totalPiasters,
-      client_created_at: now,
-      sync_status: 'pending',
-    };
+      const creditRequired =
+        paymentMethod === 'credit'
+          ? totalPiasters
+          : paymentMethod === 'split'
+            ? splitBreakdown.credit
+            : 0;
 
-    const saleItemsRecords: SaleItem[] = cart.map((item) => ({
-      id: crypto.randomUUID(),
-      store_id: storeId,
-      sale_id: saleId,
-      product_id: item.product.id,
-      product_name: item.product.name,
-      qty: item.qty,
-      price_piasters: item.product.price_piasters,
-      cost_piasters: item.product.cost_piasters,
-    }));
+      if (paymentMethod === 'split' && splitBreakdown.sum !== totalPiasters) {
+        setFeedback({
+          type: 'error',
+          text: `مجموع الدفع المختلط (${formatMoney(splitBreakdown.sum)}) لا يساوي صافي الفاتورة (${formatMoney(totalPiasters)})`,
+        });
+        return;
+      }
 
-    const movements: StockMovement[] = cart.map((item) => ({
-      id: crypto.randomUUID(),
-      store_id: storeId,
-      product_id: item.product.id,
-      type: 'sale',
-      qty_delta: -item.qty,
-      note: `فاتورة بيع #${saleId.slice(0, 6)}`,
-      created_at: now,
-    }));
-
-    const paymentRecord: Payment = {
-      id: crypto.randomUUID(),
-      store_id: storeId,
-      sale_id: saleId,
-      customer_id: paymentMethod === 'credit' ? selectedCustomerId : null,
-      amount_piasters: totalPiasters,
-      method: paymentMethod,
-      created_at: now,
-    };
-
-    await db.transaction(
-      'rw',
-      [db.sales, db.sale_items, db.stock_movements, db.payments, db.customer_ledger, db.outbox],
-      async () => {
-        await db.sales.put(saleRecord);
-        await db.sale_items.bulkPut(saleItemsRecords);
-        await db.stock_movements.bulkPut(movements);
-        await db.payments.put(paymentRecord);
-
-        await enqueueOutbox(
-          'sales',
-          saleRecord.id,
-          saleRecord as unknown as Record<string, unknown>,
-        );
-        for (const si of saleItemsRecords) {
-          await enqueueOutbox('sale_items', si.id, si as unknown as Record<string, unknown>);
+      let customer: Customer | undefined;
+      if (creditRequired > 0) {
+        if (!selectedCustomerId) {
+          setFeedback({ type: 'error', text: 'اختر العميل لتسجيل الجزء الآجل على حسابه' });
+          return;
         }
-        for (const mv of movements) {
-          await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
+        customer = await db.customers.get(selectedCustomerId);
+        if (!customer) {
+          setFeedback({ type: 'error', text: 'بيانات العميل غير موجودة' });
+          return;
         }
-        await enqueueOutbox(
-          'payments',
-          paymentRecord.id,
-          paymentRecord as unknown as Record<string, unknown>,
-        );
+        const currentDebt = await getCustomerDebt(storeId, customer.id);
+        if (currentDebt + creditRequired > customer.credit_limit_piasters) {
+          setFeedback({
+            type: 'error',
+            text: `المبلغ الآجل يتجاوز سقف ائتمان العميل (${formatMoney(customer.credit_limit_piasters)} ${settings.currencyLabel})`,
+          });
+          return;
+        }
+      }
 
-        if (paymentMethod === 'credit' && selectedCustomerId) {
-          const ledgerEntry: CustomerLedgerEntry = {
+      const now = new Date().toISOString();
+      const saleId = crypto.randomUUID();
+
+      const saleRecord: Sale = {
+        id: saleId,
+        store_id: storeId,
+        shift_id: openShift?.id ?? null,
+        customer_id: creditRequired > 0 ? selectedCustomerId : null,
+        payment_method: paymentMethod,
+        subtotal_piasters: subtotalPiasters,
+        discount_piasters: discountPiasters,
+        vat_piasters: vatBreakdown.vatPiasters,
+        total_piasters: totalPiasters,
+        client_created_at: now,
+        sync_status: 'pending',
+      };
+
+      const saleItemsRecords: SaleItem[] = cart.map((item) => ({
+        id: crypto.randomUUID(),
+        store_id: storeId,
+        sale_id: saleId,
+        product_id: item.product.id,
+        product_name: item.product.name,
+        qty: item.qty,
+        price_piasters: item.product.price_piasters,
+        cost_piasters: item.product.cost_piasters,
+      }));
+
+      const movements: StockMovement[] = cart.map((item) => ({
+        id: crypto.randomUUID(),
+        store_id: storeId,
+        product_id: item.product.id,
+        type: 'sale',
+        qty_delta: -item.qty,
+        note: `فاتورة بيع #${saleId.slice(0, 6)}`,
+        created_at: now,
+      }));
+
+      const paymentRecords: Payment[] = [];
+      if (paymentMethod === 'cash' || paymentMethod === 'card' || paymentMethod === 'credit') {
+        paymentRecords.push({
+          id: crypto.randomUUID(),
+          store_id: storeId,
+          sale_id: saleId,
+          customer_id: paymentMethod === 'credit' ? selectedCustomerId : null,
+          amount_piasters: totalPiasters,
+          method: paymentMethod,
+          created_at: now,
+        });
+      } else {
+        if (splitBreakdown.cash > 0) {
+          paymentRecords.push({
             id: crypto.randomUUID(),
             store_id: storeId,
-            customer_id: selectedCustomerId,
-            type: 'debit',
-            amount_piasters: totalPiasters,
-            note: `فاتورة مبيعات آجلة #${saleId.slice(0, 6)}`,
+            sale_id: saleId,
+            customer_id: null,
+            amount_piasters: splitBreakdown.cash,
+            method: 'cash',
             created_at: now,
-          };
-          await db.customer_ledger.put(ledgerEntry);
-          await enqueueOutbox(
-            'customer_ledger',
-            ledgerEntry.id,
-            ledgerEntry as unknown as Record<string, unknown>,
-          );
+          });
         }
-      },
-    );
+        if (splitBreakdown.card > 0) {
+          paymentRecords.push({
+            id: crypto.randomUUID(),
+            store_id: storeId,
+            sale_id: saleId,
+            customer_id: null,
+            amount_piasters: splitBreakdown.card,
+            method: 'card',
+            created_at: now,
+          });
+        }
+        if (splitBreakdown.credit > 0) {
+          paymentRecords.push({
+            id: crypto.randomUUID(),
+            store_id: storeId,
+            sale_id: saleId,
+            customer_id: selectedCustomerId,
+            amount_piasters: splitBreakdown.credit,
+            method: 'credit',
+            created_at: now,
+          });
+        }
+      }
 
-    setLastPrintedReceipt({
-      sale: saleRecord,
-      items: saleItemsRecords,
-      customerName: customer?.name,
-    });
-    setCart([]);
-    setDiscountInput('');
-    setPaymentMethod('cash');
-    setSelectedCustomerId('');
-    setFeedback({
-      type: 'success',
-      text: `تم حفظ الفاتورة #${saleId.slice(0, 8).toUpperCase()} بنجاح`,
-    });
+      await db.transaction(
+        'rw',
+        [
+          db.sales,
+          db.sale_items,
+          db.stock_movements,
+          db.payments,
+          db.customer_ledger,
+          db.audit_logs,
+          db.outbox,
+        ],
+        async () => {
+          await db.sales.put(saleRecord);
+          await db.sale_items.bulkPut(saleItemsRecords);
+          await db.stock_movements.bulkPut(movements);
+          await db.payments.bulkPut(paymentRecords);
 
-    void flushOutbox(offlineSimulated);
-    barcodeInputRef.current?.focus();
+          await enqueueOutbox(
+            'sales',
+            saleRecord.id,
+            saleRecord as unknown as Record<string, unknown>,
+          );
+          for (const si of saleItemsRecords) {
+            await enqueueOutbox('sale_items', si.id, si as unknown as Record<string, unknown>);
+          }
+          for (const mv of movements) {
+            await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
+          }
+          for (const pay of paymentRecords) {
+            await enqueueOutbox('payments', pay.id, pay as unknown as Record<string, unknown>);
+          }
 
-    if (shouldPrint) {
-      setTimeout(() => window.print(), 100);
+          if (creditRequired > 0 && selectedCustomerId) {
+            const ledgerEntry: CustomerLedgerEntry = {
+              id: crypto.randomUUID(),
+              store_id: storeId,
+              customer_id: selectedCustomerId,
+              type: 'debit',
+              amount_piasters: creditRequired,
+              note: `فاتورة مبيعات آجلة #${saleId.slice(0, 6)}`,
+              created_at: now,
+            };
+            await db.customer_ledger.put(ledgerEntry);
+            await enqueueOutbox(
+              'customer_ledger',
+              ledgerEntry.id,
+              ledgerEntry as unknown as Record<string, unknown>,
+            );
+          }
+
+          if (discountPiasters > 0) {
+            await recordAuditLog({
+              storeId,
+              actorRole: role,
+              actorName: userName,
+              action: 'sale_discount',
+              entityId: saleId,
+              details: `خصم بقيمة ${formatMoney(discountPiasters)} ${settings.currencyLabel} على الفاتورة #${saleId.slice(0, 6)}`,
+            });
+          }
+        },
+      );
+
+      setLastPrintedReceipt({
+        sale: saleRecord,
+        items: saleItemsRecords,
+        customerName: customer?.name,
+        tenderedPiasters: paymentMethod === 'cash' ? tenderedPiasters : undefined,
+        changePiasters: paymentMethod === 'cash' ? changePiasters : undefined,
+      });
+
+      setCart([]);
+      setDiscountInput('');
+      setTenderedInput('');
+      setSplitCashInput('');
+      setSplitCardInput('');
+      setSplitCreditInput('');
+      setPaymentMethod('cash');
+      setSelectedCustomerId('');
+      setMobilePane('catalog');
+      setFeedback({
+        type: 'success',
+        text: `تم حفظ الفاتورة #${saleId.slice(0, 8).toUpperCase()} بنجاح`,
+      });
+
+      void flushOutbox(offlineSimulated);
+      barcodeInputRef.current?.focus();
+
+      if (shouldPrint) {
+        setTimeout(() => window.print(), 100);
+      }
+    },
+    [
+      cart,
+      settings.requireShiftBeforeSale,
+      settings.currencyLabel,
+      openShift,
+      subtotalPiasters,
+      discountPiasters,
+      vatBreakdown.vatPiasters,
+      role,
+      userName,
+      paymentMethod,
+      totalPiasters,
+      splitBreakdown,
+      selectedCustomerId,
+      storeId,
+      tenderedPiasters,
+      changePiasters,
+      offlineSimulated,
+    ],
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'F2' && cart.length > 0) {
+        e.preventDefault();
+        void executeCheckout(false);
+      } else if (e.key === 'F4' && cart.length > 0) {
+        e.preventDefault();
+        void handleHoldCurrentCart();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [cart.length, executeCheckout, handleHoldCurrentCart]);
+
+  const handleConfirmDiscountPin = async (e: FormEvent) => {
+    e.preventDefault();
+    const ok = await verifyManagerPin(pinInput, settings.managerPinHash);
+    if (!ok) {
+      setFeedback({ type: 'error', text: 'رمز PIN للمدير غير صحيح لاعتماد الخصم' });
+      return;
     }
+    setPinModalOpen(false);
+    setPinInput('');
+    await executeCheckout(pendingPrintAfterPin, true);
   };
 
+  const btnPadding = settings.touchLargeMode ? 'py-3 px-3.5' : 'py-2 px-3';
+
   return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 print:hidden">
-        {/* القسم الأيمن: الباركود + كتالوج الأصناف المقسّم بالصفحات */}
-        <div className="lg:col-span-7 space-y-4">
-          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+    <div className="h-full w-full flex flex-col min-h-0 overflow-hidden">
+      {/* شريط تبديل سريع للموبايل والتابلت فقط (< lg) */}
+      <div className="lg:hidden shrink-0 grid grid-cols-2 gap-2 mb-2.5 bg-white p-1.5 rounded-2xl border border-slate-200 shadow-sm print:hidden">
+        <button
+          type="button"
+          onClick={() => setMobilePane('catalog')}
+          className={`py-2 px-3 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+            mobilePane === 'catalog'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <LayoutGrid className="w-4 h-4" />
+          الأصناف والباركود
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('cart')}
+          className={`py-2 px-3 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+            mobilePane === 'cart'
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <ShoppingBag className="w-4 h-4" />
+          السلة ({cart.length})
+          {totalPiasters > 0 && (
+            <span className="px-1.5 py-0.5 rounded-md bg-black/20 text-[10px]">
+              {formatMoney(totalPiasters)}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* الشبكة الرئيسية المقفولة على ارتفاع الشاشة */}
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3.5 overflow-hidden print:hidden">
+        {/* قسم الكتالوج والباركود */}
+        <div
+          className={`lg:col-span-7 xl:col-span-8 h-full min-h-0 flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden ${
+            mobilePane === 'catalog' ? 'flex' : 'hidden lg:flex'
+          }`}
+        >
+          <div className="shrink-0 p-3 sm:p-4 border-b border-slate-100 space-y-2.5 bg-white">
             <form onSubmit={handleBarcodeSubmit} className="flex gap-2">
               <div className="relative flex-1">
                 <Barcode className="w-4 h-4 text-emerald-600 absolute right-3 top-1/2 -translate-y-1/2" />
                 <input
                   ref={barcodeInputRef}
+                  data-barcode-input="true"
                   type="text"
                   autoFocus
                   value={barcodeQuery}
                   onChange={(e) => setBarcodeQuery(e.target.value)}
-                  placeholder="امسح الباركود أو اكتب الكود واضغط Enter..."
-                  className="w-full pr-9 pl-3 py-2.5 rounded-xl border border-slate-300 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  placeholder="امسح باركود القطعة، الكرتونة، أو الميزان واضغط Enter..."
+                  className={`w-full pr-9 pl-3 ${
+                    settings.touchLargeMode ? 'py-3 text-sm' : 'py-2 text-xs'
+                  } rounded-xl border border-slate-300 font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500`}
                 />
               </div>
               <button
                 type="submit"
-                className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+                className={`${btnPadding} rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shrink-0`}
               >
                 إضافة
               </button>
             </form>
 
             {settings.showQuickProducts && (
-              <>
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative flex-1 min-w-45">
-                    <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="text"
-                      value={catalogSearch}
-                      onChange={(e) => {
-                        setCatalogSearch(e.target.value);
-                        paginatedCatalog.setPage(1);
-                      }}
-                      placeholder="بحث سريع بالاسم أو الباركود..."
-                      className="w-full pr-9 pl-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:outline-none"
-                    />
-                  </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="relative sm:w-56 shrink-0">
+                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={catalogSearch}
+                    onChange={(e) => {
+                      setCatalogSearch(e.target.value);
+                      paginatedCatalog.setPage(1);
+                    }}
+                    placeholder="بحث بالاسم أو الباركود..."
+                    className="w-full pr-9 pl-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs focus:bg-white focus:outline-none"
+                  />
+                </div>
 
-                  <div className="flex items-center gap-1 overflow-x-auto">
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCategory('ALL');
+                      paginatedCatalog.setPage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
+                      selectedCategory === 'ALL'
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    الكل ({paginatedCatalog.totalItems})
+                  </button>
+                  {categories.map((cat) => (
                     <button
+                      key={cat}
                       type="button"
                       onClick={() => {
-                        setSelectedCategory('ALL');
+                        setSelectedCategory(cat);
                         paginatedCatalog.setPage(1);
                       }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap ${
-                        selectedCategory === 'ALL'
-                          ? 'bg-slate-800 text-white'
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition ${
+                        selectedCategory === cat
+                          ? 'bg-emerald-600 text-white'
                           : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                       }`}
                     >
-                      الكل ({paginatedCatalog.totalItems})
+                      {cat}
                     </button>
-                    {categories.map((cat) => (
-                      <button
-                        key={cat}
-                        type="button"
-                        onClick={() => {
-                          setSelectedCategory(cat);
-                          paginatedCatalog.setPage(1);
-                        }}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap ${
-                          selectedCategory === cat
-                            ? 'bg-emerald-600 text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        {cat}
-                      </button>
-                    ))}
-                  </div>
+                  ))}
                 </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                  {paginatedCatalog.items.map((product) => {
-                    const stock = visibleStockMap[product.id] ?? 0;
-                    const isLow = stock <= product.min_stock;
-
-                    return (
-                      <button
-                        key={product.id}
-                        type="button"
-                        onClick={() => addToCart(product)}
-                        style={{ contentVisibility: 'auto' }}
-                        className="p-3 rounded-xl border border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/40 text-right transition flex flex-col justify-between gap-2 bg-white"
-                      >
-                        <div>
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500">
-                            {product.category}
-                          </span>
-                          <p className="font-bold text-xs text-slate-800 mt-1 line-clamp-2">
-                            {product.name}
-                          </p>
-                        </div>
-
-                        <div className="flex items-center justify-between pt-1 border-t border-slate-100">
-                          <span className="font-extrabold text-xs text-emerald-700">
-                            {formatMoney(product.price_piasters)} {settings.currencyLabel}
-                          </span>
-                          <span
-                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                              stock <= 0
-                                ? 'bg-rose-100 text-rose-700'
-                                : isLow
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-slate-100 text-slate-600'
-                            }`}
-                          >
-                            مخزون: {stock}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="rounded-xl overflow-hidden border border-slate-200">
-                  <PaginationBar
-                    compact
-                    page={paginatedCatalog.page}
-                    totalPages={paginatedCatalog.totalPages}
-                    totalItems={paginatedCatalog.totalItems}
-                    pageSize={paginatedCatalog.pageSize}
-                    onPageChange={paginatedCatalog.setPage}
-                  />
-                </div>
-              </>
+              </div>
             )}
           </div>
+
+          {settings.showQuickProducts ? (
+            <>
+              <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-3 sm:p-4 bg-slate-50/40">
+                {paginatedCatalog.items.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-xs text-slate-400">
+                    لا توجد أصناف مطابقة للبحث
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
+                    {paginatedCatalog.items.map((product) => {
+                      const stock = visibleStockMap[product.id] ?? 0;
+                      const isLow = stock <= product.min_stock;
+
+                      return (
+                        <div
+                          key={product.id}
+                          style={{ contentVisibility: 'auto' }}
+                          className="p-2.5 sm:p-3 rounded-xl border border-slate-200 hover:border-emerald-500 hover:shadow-sm transition flex flex-col justify-between gap-2 bg-white"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => addToCart(product, 1)}
+                            className="text-right space-y-1 flex-1"
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 truncate max-w-20">
+                                {product.category}
+                              </span>
+                              {product.wholesale_min_qty && (
+                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold shrink-0">
+                                  جملة {product.wholesale_min_qty}+
+                                </span>
+                              )}
+                            </div>
+                            <p className="font-bold text-xs text-slate-800 line-clamp-2 leading-snug">
+                              {product.name}
+                            </p>
+                          </button>
+
+                          <div className="space-y-1.5 pt-1.5 border-t border-slate-100">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-extrabold text-xs text-emerald-700">
+                                {formatMoney(product.price_piasters)}{' '}
+                                <span className="text-[10px] font-normal">
+                                  {settings.currencyLabel}
+                                </span>
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                  stock <= 0
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : isLow
+                                      ? 'bg-amber-100 text-amber-800'
+                                      : 'bg-slate-100 text-slate-600'
+                                }`}
+                              >
+                                {stock}
+                              </span>
+                            </div>
+
+                            {product.pack_size && product.pack_size > 1 && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  addToCart(
+                                    product,
+                                    product.pack_size!,
+                                    product.pack_price_piasters
+                                      ? Math.round(product.pack_price_piasters / product.pack_size!)
+                                      : undefined,
+                                    product.pack_name ?? 'كرتونة',
+                                  )
+                                }
+                                className="w-full py-1 px-2 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                              >
+                                <Layers className="w-3 h-3 shrink-0" />
+                                <span className="truncate">
+                                  + {product.pack_name ?? 'كرتونة'} ({product.pack_size})
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="shrink-0 border-t border-slate-200 bg-white">
+                <PaginationBar
+                  compact
+                  page={paginatedCatalog.page}
+                  totalPages={paginatedCatalog.totalPages}
+                  totalItems={paginatedCatalog.totalItems}
+                  pageSize={paginatedCatalog.pageSize}
+                  onPageChange={paginatedCatalog.setPage}
+                />
+              </div>
+            </>
+          ) : (
+            <div className="flex-1 flex items-center justify-center text-xs text-slate-400 p-6 text-center">
+              وضع المسح السريع بالباركود مفعل (يمكنك إظهار شبكة الأصناف من الإعدادات)
+            </div>
+          )}
         </div>
 
-        {/* القسم الأيسر: سلة الفاتورة الحالية والدفع */}
-        <div className="lg:col-span-5 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between space-y-4">
-          <div className="space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+        {/* قسم السلة والدفع */}
+        <div
+          className={`lg:col-span-5 xl:col-span-4 h-full min-h-0 flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden ${
+            mobilePane === 'cart' ? 'flex' : 'hidden lg:flex'
+          }`}
+        >
+          <div className="shrink-0 p-3 sm:p-4 border-b border-slate-100 space-y-2 bg-white">
+            <div className="flex items-center justify-between gap-2">
               <h2 className="font-extrabold text-slate-800 flex items-center gap-2 text-sm">
-                <ShoppingBag className="w-5 h-5 text-emerald-600" />
-                سلة الفاتورة ({cart.reduce((s, i) => s + i.qty, 0)} قطعة)
+                <ShoppingBag className="w-4 h-4 text-emerald-600" />
+                السلة ({cart.length})
               </h2>
-              {cart.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setCart([])}
-                  className="text-xs text-rose-600 font-bold hover:underline"
-                >
-                  تفريغ السلة
-                </button>
-              )}
+
+              <div className="flex items-center gap-1.5">
+                {heldCarts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setHeldModalOpen(true)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 text-[11px] font-bold flex items-center gap-1"
+                  >
+                    <PlayCircle className="w-3.5 h-3.5" />
+                    معلقة ({heldCarts.length})
+                  </button>
+                )}
+
+                {cart.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void handleHoldCurrentCart()}
+                      title="تعليق الفاتورة (F4)"
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold flex items-center gap-1"
+                    >
+                      <PauseCircle className="w-3.5 h-3.5" />
+                      تعليق
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCart([])}
+                      className="text-[11px] text-rose-600 font-bold hover:underline px-1"
+                    >
+                      تفريغ
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
 
             {feedback && (
               <div
-                className={`p-3 rounded-xl text-xs font-bold flex items-center gap-2 ${
+                className={`p-2.5 rounded-xl text-xs font-bold flex items-center gap-2 ${
                   feedback.type === 'success'
                     ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                     : 'bg-rose-50 text-rose-800 border border-rose-200'
@@ -539,106 +1028,213 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 ) : (
                   <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
                 )}
-                <span>{feedback.text}</span>
+                <span className="leading-snug">{feedback.text}</span>
               </div>
             )}
-
-            <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
-              {cart.length === 0 ? (
-                <p className="py-12 text-center text-xs text-slate-400">
-                  امسح الباركود أو اختر أصنافاً من القائمة لبدء الفاتورة
-                </p>
-              ) : (
-                cart.map(({ product, qty }) => (
-                  <div key={product.id} className="py-2.5 flex items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <p className="font-bold text-xs text-slate-800 truncate">{product.name}</p>
-                      <p className="text-[11px] text-slate-400">
-                        {formatMoney(product.price_piasters)} × {qty}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => updateCartQty(product.id, -1)}
-                        className="w-7 h-7 rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center"
-                      >
-                        <Minus className="w-3.5 h-3.5" />
-                      </button>
-                      <span className="w-6 text-center font-extrabold text-xs">{qty}</span>
-                      <button
-                        type="button"
-                        onClick={() => updateCartQty(product.id, 1)}
-                        className="w-7 h-7 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center"
-                      >
-                        <Plus className="w-3.5 h-3.5" />
-                      </button>
-                      <span className="w-20 text-left font-extrabold text-xs text-slate-800">
-                        {formatMoney(product.price_piasters * qty)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => updateCartQty(product.id, -qty)}
-                        className="text-rose-500 hover:text-rose-700"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
           </div>
 
-          <div className="space-y-3 pt-3 border-t border-slate-100">
-            <div className="flex items-center gap-2">
-              <div className="relative flex-1">
-                <Percent className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="number"
-                  step="0.01"
-                  min="0"
-                  placeholder={`خصم على الفاتورة (${settings.currencyLabel})`}
-                  value={discountInput}
-                  onChange={(e) => setDiscountInput(e.target.value)}
-                  className="w-full pr-8 pl-3 py-2 rounded-xl border border-slate-300 text-xs"
-                />
+          <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3 sm:px-4 divide-y divide-slate-100">
+            {cart.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center text-center text-xs text-slate-400 py-8">
+                <ShoppingBag className="w-8 h-8 text-slate-200 mb-2" />
+                <p>امسح الباركود أو اختر أصنافاً لبدء الفاتورة</p>
               </div>
+            ) : (
+              cart.map(({ product, qty, isWholesaleApplied }) => (
+                <div key={product.id} className="py-2.5 flex items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <p className="font-bold text-xs text-slate-800 truncate">{product.name}</p>
+                      {isWholesaleApplied && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-extrabold shrink-0">
+                          جملة
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      {formatMoney(product.price_piasters)} × {qty}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void updateCartQty(product.id, -1)}
+                      className={`${
+                        settings.touchLargeMode ? 'w-8 h-8' : 'w-7 h-7'
+                      } rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center`}
+                    >
+                      <Minus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="w-8 text-center font-extrabold text-xs">{qty}</span>
+                    <button
+                      type="button"
+                      onClick={() => void updateCartQty(product.id, 1)}
+                      className={`${
+                        settings.touchLargeMode ? 'w-8 h-8' : 'w-7 h-7'
+                      } rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center`}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="w-16 text-left font-extrabold text-xs text-slate-800">
+                      {formatMoney(Math.round(product.price_piasters * qty))}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void updateCartQty(product.id, -qty)}
+                      className="text-rose-500 hover:text-rose-700 p-1"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          <div className="shrink-0 p-3 sm:p-4 border-t border-slate-200 bg-slate-50/70 space-y-2.5">
+            <div className="relative">
+              <Percent className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder={`خصم على الفاتورة (${settings.currencyLabel})`}
+                value={discountInput}
+                onChange={(e) => setDiscountInput(e.target.value)}
+                className="w-full pr-8 pl-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs"
+              />
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-4 gap-1.5">
               <button
                 type="button"
                 onClick={() => setPaymentMethod('cash')}
-                className={`py-2.5 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 ${
+                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
                   paymentMethod === 'cash'
                     ? 'bg-emerald-600 text-white border-emerald-600'
                     : 'bg-white text-slate-700 border-slate-300'
                 }`}
               >
-                <Banknote className="w-4 h-4" />
-                نقدي (كاش)
+                <Banknote className="w-3.5 h-3.5" />
+                نقدي
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('card')}
+                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                  paymentMethod === 'card'
+                    ? 'bg-indigo-600 text-white border-indigo-600'
+                    : 'bg-white text-slate-700 border-slate-300'
+                }`}
+              >
+                <CreditCard className="w-3.5 h-3.5" />
+                بطاقة
               </button>
               <button
                 type="button"
                 onClick={() => setPaymentMethod('credit')}
-                className={`py-2.5 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 ${
+                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
                   paymentMethod === 'credit'
                     ? 'bg-amber-600 text-white border-amber-600'
                     : 'bg-white text-slate-700 border-slate-300'
                 }`}
               >
-                <UserCheck className="w-4 h-4" />
-                آجل على عميل
+                <UserCheck className="w-3.5 h-3.5" />
+                آجل
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaymentMethod('split')}
+                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                  paymentMethod === 'split'
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-white text-slate-700 border-slate-300'
+                }`}
+              >
+                <Split className="w-3.5 h-3.5" />
+                مختلط
               </button>
             </div>
 
-            {paymentMethod === 'credit' && (
+            {paymentMethod === 'cash' && totalPiasters > 0 && (
+              <div className="p-2 rounded-xl bg-white border border-slate-200 space-y-1.5 text-xs">
+                <div className="flex items-center gap-1">
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="المدفوع..."
+                    value={tenderedInput}
+                    onChange={(e) => setTenderedInput(e.target.value)}
+                    className="flex-1 min-w-0 p-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs font-bold"
+                  />
+                  {[50, 100, 200].map((note) => (
+                    <button
+                      key={note}
+                      type="button"
+                      onClick={() => setTenderedInput(String(note))}
+                      className="px-2 py-1.5 rounded-lg bg-slate-100 hover:bg-emerald-50 border border-slate-200 font-bold text-[11px] shrink-0"
+                    >
+                      {note}
+                    </button>
+                  ))}
+                </div>
+                {changePiasters > 0 && (
+                  <div className="flex items-center justify-between text-emerald-700 font-extrabold px-1">
+                    <span>الباقي للعميل:</span>
+                    <span>
+                      {formatMoney(changePiasters)} {settings.currencyLabel}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {paymentMethod === 'split' && (
+              <div className="p-2 rounded-xl bg-white border border-slate-200 grid grid-cols-3 gap-1.5 text-xs">
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 block">نقدي</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={splitCashInput}
+                    onChange={(e) => setSplitCashInput(e.target.value)}
+                    className="w-full p-1.5 rounded-lg border border-slate-300 font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 block">بطاقة</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={splitCardInput}
+                    onChange={(e) => setSplitCardInput(e.target.value)}
+                    className="w-full p-1.5 rounded-lg border border-slate-300 font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-slate-500 block">آجل</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={splitCreditInput}
+                    onChange={(e) => setSplitCreditInput(e.target.value)}
+                    className="w-full p-1.5 rounded-lg border border-slate-300 font-bold"
+                  />
+                </div>
+              </div>
+            )}
+
+            {(paymentMethod === 'credit' ||
+              (paymentMethod === 'split' && splitBreakdown.credit > 0)) && (
               <select
                 value={selectedCustomerId}
                 onChange={(e) => setSelectedCustomerId(e.target.value)}
-                className="w-full p-2.5 rounded-xl border border-amber-300 bg-amber-50/60 text-xs font-bold"
+                className="w-full p-2 rounded-xl border border-amber-300 bg-amber-50 text-xs font-bold"
               >
                 <option value="">-- اختر العميل المسجل --</option>
                 {customersList.map((c) => (
@@ -649,16 +1245,21 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               </select>
             )}
 
-            <div className="p-4 rounded-xl bg-slate-900 text-white flex items-center justify-between">
+            <div className="px-3.5 py-2.5 rounded-xl bg-slate-900 text-white flex items-center justify-between">
               <div>
-                <p className="text-xs text-slate-400">الصافي المطلوب</p>
+                <p className="text-[11px] text-slate-400">الصافي المطلوب</p>
                 {discountPiasters > 0 && (
-                  <p className="text-[11px] text-amber-300">
+                  <p className="text-[10px] text-amber-300">
                     خصم: {formatMoney(discountPiasters)} {settings.currencyLabel}
                   </p>
                 )}
+                {vatBreakdown.vatPiasters > 0 && (
+                  <p className="text-[10px] text-slate-300">
+                    ضريبة ({settings.vatPercent}%): {formatMoney(vatBreakdown.vatPiasters)}
+                  </p>
+                )}
               </div>
-              <p className="text-2xl font-extrabold text-emerald-400">
+              <p className="text-xl sm:text-2xl font-extrabold text-emerald-400">
                 {formatMoney(totalPiasters)}{' '}
                 <span className="text-xs font-normal">{settings.currencyLabel}</span>
               </p>
@@ -668,59 +1269,115 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               <button
                 type="button"
                 disabled={cart.length === 0}
-                onClick={() => void handleCheckout(false)}
-                className="py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5"
+                onClick={() => void executeCheckout(false)}
+                className={`${
+                  settings.touchLargeMode ? 'py-3.5' : 'py-2.5'
+                } rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5`}
               >
                 <CheckCircle2 className="w-4 h-4" />
-                حفظ الفاتورة
+                حفظ (F2)
               </button>
               <button
                 type="button"
                 disabled={cart.length === 0}
-                onClick={() => void handleCheckout(true)}
-                className="py-3 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5"
+                onClick={() => void executeCheckout(true)}
+                className={`${
+                  settings.touchLargeMode ? 'py-3.5' : 'py-2.5'
+                } rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5`}
               >
                 <Printer className="w-4 h-4" />
-                حفظ وطباعة 80mm
+                حفظ وطباعة
               </button>
             </div>
           </div>
         </div>
       </div>
 
-      {/* قالب الطباعة الحراري 80mm */}
-      {lastPrintedReceipt && (
-        <div className="hidden print:block w-[76mm] mx-auto text-black text-xs font-mono space-y-2 p-2">
-          <div className="text-center border-b border-dashed border-black pb-2">
-            <p className="font-bold text-sm">{settings.customStoreName.trim() || storeName}</p>
-            {settings.storePhone && <p>هاتف: {settings.storePhone}</p>}
-            <p>فاتورة #{lastPrintedReceipt.sale.id.slice(0, 8).toUpperCase()}</p>
-            <p>{new Date(lastPrintedReceipt.sale.client_created_at).toLocaleString('ar-EG')}</p>
-            {lastPrintedReceipt.customerName && <p>العميل: {lastPrintedReceipt.customerName}</p>}
+      {heldModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50 print:hidden">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-3">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-extrabold text-slate-800 text-sm">الفواتير المعلقة</h3>
+              <button
+                type="button"
+                onClick={() => setHeldModalOpen(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto custom-scrollbar text-xs">
+              {heldCarts.map((h) => (
+                <div key={h.id} className="py-2.5 flex items-center justify-between gap-2">
+                  <div>
+                    <p className="font-bold text-slate-800">{h.label}</p>
+                    <p className="text-[11px] text-slate-400">
+                      {new Date(h.created_at).toLocaleTimeString('ar-EG')}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleResumeHeldCart(h)}
+                    className="px-3 py-1.5 rounded-lg bg-emerald-600 text-white font-bold shrink-0"
+                  >
+                    استرجاع
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
-
-          <div className="space-y-1 border-b border-dashed border-black pb-2">
-            {lastPrintedReceipt.items.map((it) => (
-              <div key={it.id} className="flex justify-between">
-                <span>
-                  {it.product_name} × {it.qty}
-                </span>
-                <span>{formatMoney(it.price_piasters * it.qty)}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="flex justify-between font-bold text-sm">
-            <span>الإجمالي:</span>
-            <span>
-              {formatMoney(lastPrintedReceipt.sale.total_piasters)} {settings.currencyLabel}
-            </span>
-          </div>
-          {settings.receiptFooter && (
-            <p className="text-center text-[10px] pt-2">{settings.receiptFooter}</p>
-          )}
         </div>
       )}
+
+      {pinModalOpen && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 print:hidden">
+          <div className="bg-white rounded-2xl max-w-xs w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="font-extrabold text-slate-800 text-sm flex items-center gap-1.5">
+                <KeyRound className="w-4 h-4 text-amber-600" />
+                موافقة المدير على الخصم
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPinModalOpen(false)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmDiscountPin} className="space-y-3 text-xs">
+              <p className="text-slate-500">
+                الخصم يتجاوز 15%. أدخل رمز PIN للمدير لإتمام الفاتورة:
+              </p>
+              <input
+                type="password"
+                inputMode="numeric"
+                autoFocus
+                required
+                placeholder="••••"
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-300 text-center text-lg font-mono"
+              />
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-emerald-600 text-white font-bold"
+              >
+                اعتماد الخصم وحفظ الفاتورة
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      <Receipt80mm
+        storeName={storeName}
+        sale={lastPrintedReceipt?.sale ?? null}
+        items={lastPrintedReceipt?.items ?? []}
+        customerName={lastPrintedReceipt?.customerName}
+        tenderedPiasters={lastPrintedReceipt?.tenderedPiasters}
+        changePiasters={lastPrintedReceipt?.changePiasters}
+      />
     </div>
   );
 }

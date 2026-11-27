@@ -17,8 +17,10 @@ import {
   Trash2,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
+import { getCustomerDebt } from '../../infrastructure/db/aggregators';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
 import { ReturnReceipt80mm } from '../../infrastructure/print/ReturnReceipt80mm';
+import { recordAuditLog } from '../../core/security';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
@@ -45,7 +47,7 @@ export function ReturnsExchangePage({
   offlineSimulated,
   preselectedSaleId,
 }: ReturnsExchangePageProps) {
-  const { storeId, storeName } = useAuth();
+  const { storeId, storeName, role, userName } = useAuth();
   const { settings, playBeep } = useSettings();
 
   const [saleSearch, setSaleSearch] = useState('');
@@ -55,6 +57,9 @@ export function ReturnsExchangePage({
   );
   const [syncedSaleDefaultsId, setSyncedSaleDefaultsId] = useState<string>('');
   const [returnQuantities, setReturnQuantities] = useState<Record<string, number>>({});
+  const [returnConditions, setReturnConditions] = useState<
+    Record<string, 'resellable' | 'damaged'>
+  >({});
   const [operationMode, setOperationMode] = useState<'return' | 'exchange'>('return');
   const [refundMethod, setRefundMethod] = useState<'cash' | 'credit_note'>('cash');
   const [exchangePaymentMethod, setExchangePaymentMethod] = useState<'cash' | 'credit'>('cash');
@@ -76,13 +81,13 @@ export function ReturnsExchangePage({
     if (preselectedSaleId) {
       setSelectedSaleId(preselectedSaleId);
       setReturnQuantities({});
+      setReturnConditions({});
       setExchangeCart([]);
       setOperationMode('return');
       setFeedback(null);
     }
   }
 
-  // 1. Pagination مفهرس للفواتير (يجلب 12 فاتورة فقط في كل صفحة من IndexedDB مباشرة)
   const paginatedSales = usePaginatedDexie<Sale>({
     pageSize: 12,
     searchQuery: saleSearch,
@@ -119,7 +124,6 @@ export function ReturnsExchangePage({
     },
   });
 
-  // 2. Pagination مفهرس لسجل المرتجعات (15 صف في الصفحة)
   const paginatedReturns = usePaginatedDexie<SaleReturn>({
     pageSize: 15,
     deps: [storeId],
@@ -134,7 +138,6 @@ export function ReturnsExchangePage({
         .toArray(),
   });
 
-  // 3. جلب الفاتورة المختارة وبنودها ومرتجعاتها السابقة فقط (O(1) Indexed Lookup)
   const activeSale = useLiveQuery(
     () => (selectedSaleId ? db.sales.get(selectedSaleId) : undefined),
     [selectedSaleId],
@@ -163,7 +166,6 @@ export function ReturnsExchangePage({
     [activeSale?.customer_id],
   );
 
-  // خريطة أسماء العملاء للفواتير المعروضة في الصفحة الحالية فقط
   const pageCustomersMap = useLiveQuery(
     async () => {
       const ids = Array.from(
@@ -183,7 +185,6 @@ export function ReturnsExchangePage({
     new Map<string, string>(),
   );
 
-  // جلب 8 أصناف بديلة فقط عند الاستبدال
   const replacementSuggestions = useLiveQuery(
     async () => {
       if (operationMode !== 'exchange') return [] as Product[];
@@ -221,7 +222,7 @@ export function ReturnsExchangePage({
     setRefundMethod(
       activeSale.payment_method === 'credit' && activeSale.customer_id ? 'credit_note' : 'cash',
     );
-    setExchangePaymentMethod(activeSale.payment_method);
+    setExchangePaymentMethod(activeSale.payment_method === 'credit' ? 'credit' : 'cash');
   }
 
   const alreadyReturnedByProduct = useMemo(() => {
@@ -239,30 +240,33 @@ export function ReturnsExchangePage({
       const previouslyReturned = alreadyReturnedByProduct[line.product_id] ?? 0;
       const maxReturnable = Math.max(0, line.qty - previouslyReturned);
       const selectedQty = Math.min(maxReturnable, returnQuantities[line.product_id] ?? 0);
+      const condition = returnConditions[line.product_id] ?? 'resellable';
       return {
         ...line,
         previouslyReturned,
         maxReturnable,
         selectedQty,
+        condition,
       };
     });
-  }, [selectedSaleItems, alreadyReturnedByProduct, returnQuantities]);
+  }, [selectedSaleItems, alreadyReturnedByProduct, returnQuantities, returnConditions]);
 
   const handleSelectSale = (sale: Sale) => {
     setSelectedSaleId(sale.id);
     setSyncedSaleDefaultsId(sale.id);
     setReturnQuantities({});
+    setReturnConditions({});
     setExchangeCart([]);
     setOperationMode('return');
     setRefundMethod(sale.payment_method === 'credit' && sale.customer_id ? 'credit_note' : 'cash');
-    setExchangePaymentMethod(sale.payment_method);
+    setExchangePaymentMethod(sale.payment_method === 'credit' ? 'credit' : 'cash');
     setFeedback(null);
   };
 
   const updateReturnQty = (productId: string, delta: number, maxQty: number) => {
     setReturnQuantities((prev) => {
       const current = prev[productId] ?? 0;
-      const next = Math.max(0, Math.min(maxQty, current + delta));
+      const next = Math.max(0, Math.min(maxQty, Number((current + delta).toFixed(3))));
       return { ...prev, [productId]: next };
     });
   };
@@ -356,14 +360,7 @@ export function ReturnsExchangePage({
       activeSaleCustomer &&
       netDifferencePiasters > 0
     ) {
-      const custEntries = await db.customer_ledger
-        .where('[store_id+customer_id+created_at]')
-        .between([storeId, activeSaleCustomer.id, ''], [storeId, activeSaleCustomer.id, '\uffff'])
-        .toArray();
-      const currentDebt = custEntries.reduce(
-        (sum, l) => (l.type === 'debit' ? sum + l.amount_piasters : sum - l.amount_piasters),
-        0,
-      );
+      const currentDebt = await getCustomerDebt(storeId, activeSaleCustomer.id);
       if (currentDebt + netDifferencePiasters > activeSaleCustomer.credit_limit_piasters) {
         setFeedback({
           type: 'error',
@@ -383,6 +380,7 @@ export function ReturnsExchangePage({
       qty: l.selectedQty,
       price_piasters: Math.round(l.price_piasters * discountRatio),
       cost_piasters: l.cost_piasters,
+      condition: l.condition,
     }));
 
     const saleReturnRecord: SaleReturn = {
@@ -405,15 +403,18 @@ export function ReturnsExchangePage({
       created_at: now,
     };
 
-    const returnMovements: StockMovement[] = selectedLines.map((l) => ({
-      id: crypto.randomUUID(),
-      store_id: storeId,
-      product_id: l.product_id,
-      type: 'adjustment',
-      qty_delta: l.selectedQty,
-      note: `مرتجع فاتورة #${activeSale.id.slice(0, 6)}`,
-      created_at: now,
-    }));
+    // الأصناف السليمة فقط تعود لرصيد البيع؛ التالف لا يُضاف للمخزون القابل للبيع
+    const returnMovements: StockMovement[] = selectedLines
+      .filter((l) => l.condition === 'resellable')
+      .map((l) => ({
+        id: crypto.randomUUID(),
+        store_id: storeId,
+        product_id: l.product_id,
+        type: 'adjustment',
+        qty_delta: l.selectedQty,
+        note: `مرتجع سليم من فاتورة #${activeSale.id.slice(0, 6)}`,
+        created_at: now,
+      }));
 
     let newExchangeSale: Sale | null = null;
     let newExchangeItems: SaleItem[] = [];
@@ -455,15 +456,18 @@ export function ReturnsExchangePage({
         created_at: now,
       }));
 
-      exchangePayment = {
-        id: crypto.randomUUID(),
-        store_id: storeId,
-        sale_id: exchangeSaleId,
-        customer_id: exchangePaymentMethod === 'credit' ? activeSale.customer_id : null,
-        amount_piasters: exchangeTotalPiasters,
-        method: exchangePaymentMethod,
-        created_at: now,
-      };
+      // تسجيل حركة الدفع بالفرق الصافي فقط (netDifferencePiasters) حتى يظل جرد الدرج دقيقاً 100%
+      if (netDifferencePiasters !== 0) {
+        exchangePayment = {
+          id: crypto.randomUUID(),
+          store_id: storeId,
+          sale_id: exchangeSaleId,
+          customer_id: exchangePaymentMethod === 'credit' ? activeSale.customer_id : null,
+          amount_piasters: netDifferencePiasters,
+          method: exchangePaymentMethod,
+          created_at: now,
+        };
+      }
     }
 
     await db.transaction(
@@ -475,6 +479,7 @@ export function ReturnsExchangePage({
         db.stock_movements,
         db.payments,
         db.customer_ledger,
+        db.audit_logs,
         db.outbox,
       ],
       async () => {
@@ -485,9 +490,11 @@ export function ReturnsExchangePage({
           saleReturnRecord as unknown as Record<string, unknown>,
         );
 
-        await db.stock_movements.bulkPut(returnMovements);
-        for (const mv of returnMovements) {
-          await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
+        if (returnMovements.length > 0) {
+          await db.stock_movements.bulkPut(returnMovements);
+          for (const mv of returnMovements) {
+            await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
+          }
         }
 
         if (activeSale.customer_id) {
@@ -545,11 +552,10 @@ export function ReturnsExchangePage({
           }
         }
 
-        if (newExchangeSale && exchangePayment) {
+        if (newExchangeSale) {
           await db.sales.put(newExchangeSale);
           await db.sale_items.bulkPut(newExchangeItems);
           await db.stock_movements.bulkPut(exchangeMovements);
-          await db.payments.put(exchangePayment);
 
           await enqueueOutbox(
             'sales',
@@ -562,12 +568,24 @@ export function ReturnsExchangePage({
           for (const mv of exchangeMovements) {
             await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
           }
-          await enqueueOutbox(
-            'payments',
-            exchangePayment.id,
-            exchangePayment as unknown as Record<string, unknown>,
-          );
+          if (exchangePayment) {
+            await db.payments.put(exchangePayment);
+            await enqueueOutbox(
+              'payments',
+              exchangePayment.id,
+              exchangePayment as unknown as Record<string, unknown>,
+            );
+          }
         }
+
+        await recordAuditLog({
+          storeId,
+          actorRole: role,
+          actorName: userName,
+          action: 'sale_return',
+          entityId: returnId,
+          details: `${operationMode === 'exchange' ? 'استبدال' : 'مرتجع'} على فاتورة #${activeSale.id.slice(0, 6)} بقيمة ${formatMoney(returnTotalPiasters)} ${settings.currencyLabel}`,
+        });
       },
     );
 
@@ -577,6 +595,7 @@ export function ReturnsExchangePage({
       customerName: activeSaleCustomer?.name,
     });
     setReturnQuantities({});
+    setReturnConditions({});
     setExchangeCart([]);
     setReturnNote('');
     setFeedback({
@@ -596,8 +615,7 @@ export function ReturnsExchangePage({
 
   return (
     <div className="space-y-5">
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* العمود الأيمن: الفواتير مع Pagination سريع */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 print:hidden">
         <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
           <div className="p-4 border-b border-slate-100 space-y-3">
             <h2 className="font-bold text-slate-800 flex items-center gap-2">
@@ -654,7 +672,13 @@ export function ReturnsExchangePage({
                             : 'bg-amber-50 text-amber-700'
                         }`}
                       >
-                        {s.payment_method === 'cash' ? 'نقدي' : 'آجل'}
+                        {s.payment_method === 'cash'
+                          ? 'نقدي'
+                          : s.payment_method === 'card'
+                            ? 'بطاقة'
+                            : s.payment_method === 'split'
+                              ? 'مختلط'
+                              : 'آجل'}
                       </span>
                     </div>
                     {custName && (
@@ -678,7 +702,6 @@ export function ReturnsExchangePage({
           />
         </div>
 
-        {/* العمود الأيسر: تفاصيل الفاتورة وتحديد المرتجع أو الاستبدال */}
         <div className="lg:col-span-8 bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
           {!activeSale ? (
             <div className="py-24 text-center text-slate-400">
@@ -695,9 +718,7 @@ export function ReturnsExchangePage({
                     فاتورة #{activeSale.id.slice(0, 8).toUpperCase()}
                   </h3>
                   <p className="text-xs text-slate-500">
-                    التاريخ: {new Date(activeSale.client_created_at).toLocaleString('ar-EG')} •
-                    طريقة الدفع الأصلية:{' '}
-                    <strong>{activeSale.payment_method === 'cash' ? 'نقدي (كاش)' : 'آجل'}</strong>
+                    التاريخ: {new Date(activeSale.client_created_at).toLocaleString('ar-EG')}
                     {activeSaleCustomer && (
                       <>
                         {' '}
@@ -738,21 +759,16 @@ export function ReturnsExchangePage({
                   <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                     <tr>
                       <th className="p-3">الصنف</th>
-                      <th className="p-3 text-center">المشترى</th>
-                      <th className="p-3 text-center">مرتجع سابق</th>
                       <th className="p-3 text-center">المتاح</th>
                       <th className="p-3 text-center">كمية الإرجاع</th>
-                      <th className="p-3">قيمة المرتجع</th>
+                      <th className="p-3 text-center">حالة المرتجع</th>
+                      <th className="p-3">القيمة</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {activeSaleLines.map((line) => (
                       <tr key={line.id}>
                         <td className="p-3 font-bold text-slate-800">{line.product_name}</td>
-                        <td className="p-3 text-center">{line.qty}</td>
-                        <td className="p-3 text-center text-slate-400">
-                          {line.previouslyReturned}
-                        </td>
                         <td className="p-3 text-center font-bold text-emerald-700">
                           {line.maxReturnable}
                         </td>
@@ -768,7 +784,7 @@ export function ReturnsExchangePage({
                             >
                               <Minus className="w-3.5 h-3.5" />
                             </button>
-                            <span className="w-6 text-center font-extrabold text-sm">
+                            <span className="w-7 text-center font-extrabold text-sm">
                               {line.selectedQty}
                             </span>
                             <button
@@ -782,6 +798,25 @@ export function ReturnsExchangePage({
                               <Plus className="w-3.5 h-3.5" />
                             </button>
                           </div>
+                        </td>
+                        <td className="p-3 text-center">
+                          <select
+                            value={line.condition}
+                            onChange={(e) =>
+                              setReturnConditions((prev) => ({
+                                ...prev,
+                                [line.product_id]: e.target.value as 'resellable' | 'damaged',
+                              }))
+                            }
+                            className={`p-1.5 rounded-lg border text-[11px] font-bold ${
+                              line.condition === 'damaged'
+                                ? 'border-rose-300 bg-rose-50 text-rose-700'
+                                : 'border-emerald-300 bg-emerald-50 text-emerald-700'
+                            }`}
+                          >
+                            <option value="resellable">سليم (يعود للمخزن)</option>
+                            <option value="damaged">تالف (هالك لا يُباع)</option>
+                          </select>
                         </td>
                         <td className="p-3 font-bold text-rose-600">
                           {formatMoney(
@@ -806,7 +841,7 @@ export function ReturnsExchangePage({
                   }`}
                 >
                   <RotateCcw className="w-4 h-4" />
-                  مرتجع فقط (رد نقدي أو خصم من الحساب)
+                  مرتجع فقط
                 </button>
                 <button
                   type="button"
@@ -1024,8 +1059,7 @@ export function ReturnsExchangePage({
         </div>
       </div>
 
-      {/* سجل عمليات المرتجع والاستبدال مع Pagination */}
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden print:hidden">
         <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800">
           سجل حركات المرتجعات والاستبدال ({paginatedReturns.totalItems})
         </div>
@@ -1075,7 +1109,12 @@ export function ReturnsExchangePage({
                       </span>
                     </td>
                     <td className="p-3">
-                      {ret.items.map((i) => `${i.product_name} (${i.qty})`).join('، ')}
+                      {ret.items
+                        .map(
+                          (i) =>
+                            `${i.product_name} (${i.qty}${i.condition === 'damaged' ? ' - تالف' : ''})`,
+                        )
+                        .join('، ')}
                     </td>
                     <td className="p-3 font-bold text-rose-600">
                       {formatMoney(ret.return_total_piasters)} {settings.currencyLabel}

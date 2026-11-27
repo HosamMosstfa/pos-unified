@@ -8,6 +8,15 @@ export interface Product {
   barcode: string;
   cost_piasters: number;
   price_piasters: number;
+  wholesale_price_piasters?: number;
+  wholesale_min_qty?: number;
+  unit_name?: string;
+  pack_name?: string;
+  pack_barcode?: string;
+  pack_size?: number;
+  pack_price_piasters?: number;
+  expiry_date?: string;
+  nearest_expiry_date?: string;
   min_stock: number;
   is_active: boolean;
   updated_at: string;
@@ -16,6 +25,8 @@ export interface Product {
 export interface CartItem {
   product: Product;
   qty: number;
+  isWholesaleApplied?: boolean;
+  unitLabel?: string;
 }
 
 export interface Sale {
@@ -23,9 +34,10 @@ export interface Sale {
   store_id: string;
   shift_id: string | null;
   customer_id: string | null;
-  payment_method: 'cash' | 'credit';
+  payment_method: 'cash' | 'card' | 'credit' | 'split';
   subtotal_piasters: number;
   discount_piasters: number;
+  vat_piasters?: number;
   total_piasters: number;
   client_created_at: string;
   sync_status: 'synced' | 'pending' | 'failed';
@@ -48,6 +60,7 @@ export interface SaleReturnItem {
   qty: number;
   price_piasters: number;
   cost_piasters: number;
+  condition?: 'resellable' | 'damaged';
 }
 
 export interface SaleReturn {
@@ -71,7 +84,7 @@ export interface Payment {
   sale_id: string | null;
   customer_id: string | null;
   amount_piasters: number;
-  method: 'cash' | 'credit';
+  method: 'cash' | 'card' | 'credit';
   created_at: string;
 }
 
@@ -170,6 +183,39 @@ export interface ShiftExpense {
   created_at: string;
 }
 
+export type AuditAction =
+  | 'role_switch'
+  | 'sale_discount'
+  | 'sale_return'
+  | 'cart_item_void'
+  | 'stock_adjustment'
+  | 'price_change'
+  | 'shift_close'
+  | 'shift_blind_close'
+  | 'settings_change'
+  | 'backup_restore';
+
+export interface AuditLog {
+  id: string;
+  store_id: string;
+  actor_role: UserRole;
+  actor_name: string;
+  action: AuditAction;
+  entity_id?: string;
+  details: string;
+  created_at: string;
+}
+
+export interface HeldCart {
+  id: string;
+  store_id: string;
+  label: string;
+  items: CartItem[];
+  discount_input: string;
+  customer_id: string;
+  created_at: string;
+}
+
 export interface StoreSettings {
   customStoreName: string;
   storePhone: string;
@@ -181,6 +227,14 @@ export interface StoreSettings {
   touchLargeMode: boolean;
   showQuickProducts: boolean;
   allowCashierShiftSummary: boolean;
+  managerPinHash: string;
+  requireShiftBeforeSale: boolean;
+  scaleBarcodePrefix: string;
+  taxNumber: string;
+  vatPercent: number;
+  vatIncludedInPrice: boolean;
+  blindShiftClose: boolean;
+  enableWholesaleAutoPrice: boolean;
 }
 
 export type OutboxTable =
@@ -196,7 +250,8 @@ export type OutboxTable =
   | 'purchase_invoices'
   | 'supplier_ledger'
   | 'shifts'
-  | 'shift_expenses';
+  | 'shift_expenses'
+  | 'audit_logs';
 
 export interface OutboxItem {
   id: string;

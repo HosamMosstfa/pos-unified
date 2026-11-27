@@ -1,42 +1,115 @@
 @import 'tailwindcss';
 
 @layer base {
-  body {
-    font-family:
-      system-ui,
-      -apple-system,
-      'Segoe UI',
-      Tahoma,
-      Arial,
-      sans-serif;
+  html,
+  body,
+  #root {
+    height: 100dvh;
+    max-height: 100dvh;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #f8fafc;
+    color: #0f172a;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+  }
+
+  /* ضبط تدرج الخطوط حسب مقاس الشاشة لراحة العين */
+  html {
+    font-size: 14.5px;
+  }
+
+  @media (min-width: 768px) {
+    html {
+      font-size: 15px;
+    }
+  }
+
+  @media (min-width: 1280px) {
+    html {
+      font-size: 16px;
+    }
+  }
+
+  /* وضع شاشات اللمس الكبيرة */
+  html.touch-large {
+    font-size: 17px;
+  }
+
+  /* إغلاق الإطار الرئيسي للتطبيق ومنع السكرولبار الخارجي */
+  #root > div {
+    height: 100dvh;
+    max-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  #root header {
+    flex-shrink: 0;
+  }
+
+  #root main {
+    flex: 1 1 0%;
+    min-height: 0;
+    max-width: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: thin;
+    scrollbar-color: #cbd5e1 transparent;
   }
 }
 
-/* إعدادات الطباعة لطابعات الكاشير الحرارية 80mm */
+/* تخصيص Scrollbar داخلي ناعم ومريح للعين */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #cbd5e1 transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar,
+#root main::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track,
+#root main::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb,
+#root main::-webkit-scrollbar-thumb {
+  background-color: #cbd5e1;
+  border-radius: 9999px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover,
+#root main::-webkit-scrollbar-thumb:hover {
+  background-color: #94a3b8;
+}
+
+/* إخفاء شريط التمرير مع بقاء السحب باللمس للتصنيفات الأفقية */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* ضبط الطباعة الحرارية وفواتير 80mm وملصقات الباركود */
 @media print {
-  @page {
-    size: 80mm auto;
-    margin: 0;
-  }
-
-  body * {
-    visibility: hidden !important;
-  }
-
-  #thermal-receipt-80mm,
-  #thermal-receipt-80mm * {
-    visibility: visible !important;
-  }
-
-  #thermal-receipt-80mm {
-    position: fixed;
-    left: 0;
-    top: 0;
-    width: 76mm;
-    padding: 3mm 2mm;
+  html,
+  body,
+  #root,
+  #root > div,
+  #root main {
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
     background: #ffffff !important;
-    color: #000000 !important;
-    font-size: 12px;
-    line-height: 1.4;
   }
 }

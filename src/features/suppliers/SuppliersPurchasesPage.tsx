@@ -1,6 +1,8 @@
 import { useState, useMemo, useDeferredValue, type FormEvent } from 'react';
 import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { getSingleProductStock } from '../../infrastructure/db/aggregators';
+import { calculateWeightedAverageCost } from '../../core/taxAndQr';
 import {
   Truck,
   FilePlus2,
@@ -517,22 +519,31 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
             );
           }
         }
-
         if (updateCostPrices) {
           for (const line of draftLines) {
             const newCost = Math.max(0, toPiasters(line.unitCostInput || 0));
-            if (newCost > 0 && newCost !== line.product.cost_piasters) {
-              const updatedProduct: Product = {
-                ...line.product,
-                cost_piasters: newCost,
-                updated_at: now,
-              };
-              await db.products.put(updatedProduct);
-              await enqueueOutbox(
-                'products',
-                updatedProduct.id,
-                updatedProduct as unknown as Record<string, unknown>,
-              );
+            if (newCost > 0) {
+              const currentStock = await getSingleProductStock(storeId, line.product.id);
+              const weightedCost = calculateWeightedAverageCost({
+                currentStockQty: currentStock,
+                currentCostPiasters: line.product.cost_piasters,
+                purchasedQty: line.qty,
+                newUnitCostPiasters: newCost,
+              });
+
+              if (weightedCost !== line.product.cost_piasters) {
+                const updatedProduct: Product = {
+                  ...line.product,
+                  cost_piasters: weightedCost,
+                  updated_at: now,
+                };
+                await db.products.put(updatedProduct);
+                await enqueueOutbox(
+                  'products',
+                  updatedProduct.id,
+                  updatedProduct as unknown as Record<string, unknown>,
+                );
+              }
             }
           }
         }

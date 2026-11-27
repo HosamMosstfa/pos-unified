@@ -13,6 +13,8 @@ import type {
   SupplierLedgerEntry,
   Shift,
   ShiftExpense,
+  AuditLog,
+  HeldCart,
   OutboxItem,
 } from '../../core/types';
 
@@ -32,6 +34,8 @@ export class UnifiedPosDB extends Dexie {
   supplier_ledger!: Table<SupplierLedgerEntry, string>;
   shifts!: Table<Shift, string>;
   shift_expenses!: Table<ShiftExpense, string>;
+  audit_logs!: Table<AuditLog, string>;
+  held_carts!: Table<HeldCart, string>;
   outbox!: Table<OutboxItem, string>;
 
   constructor() {
@@ -79,7 +83,6 @@ export class UnifiedPosDB extends Dexie {
         'id, store_id, supplier_id, purchase_invoice_id, created_at, [store_id+supplier_id+created_at]',
     });
 
-    // الإصدار 6: فهارس إضافية للورديات وحركات المخزون والتصنيفات لدعم Pagination الكامل
     this.version(6).stores({
       products:
         'id, store_id, barcode, name, category, [store_id+name], [store_id+category+name], [store_id+updated_at]',
@@ -87,6 +90,16 @@ export class UnifiedPosDB extends Dexie {
         'id, store_id, product_id, type, created_at, [store_id+product_id], [store_id+created_at]',
       shifts: 'id, store_id, status, opened_at, [store_id+opened_at]',
       shift_expenses: 'id, store_id, shift_id, created_at, [store_id+shift_id]',
+    });
+
+    this.version(7).stores({
+      audit_logs: 'id, store_id, action, actor_role, created_at, [store_id+created_at]',
+      held_carts: 'id, store_id, created_at, [store_id+created_at]',
+    });
+
+    this.version(8).stores({
+      products:
+        'id, store_id, barcode, pack_barcode, name, category, nearest_expiry_date, [store_id+name], [store_id+category+name], [store_id+updated_at]',
     });
   }
 }
@@ -107,6 +120,13 @@ export async function seedInitialArabicData(storeId = DEFAULT_STORE_ID): Promise
       barcode: '6221001',
       cost_piasters: 3800,
       price_piasters: 4500,
+      wholesale_min_qty: 6,
+      wholesale_price_piasters: 4200,
+      unit_name: 'عبوة',
+      pack_name: 'كرتونة (12 عبوة)',
+      pack_barcode: '622100199',
+      pack_size: 12,
+      pack_price_piasters: 49800,
       min_stock: 10,
       is_active: true,
       updated_at: now,
@@ -119,6 +139,13 @@ export async function seedInitialArabicData(storeId = DEFAULT_STORE_ID): Promise
       barcode: '6221002',
       cost_piasters: 2900,
       price_piasters: 3500,
+      wholesale_min_qty: 10,
+      wholesale_price_piasters: 3250,
+      unit_name: 'كيس',
+      pack_name: 'شيكارة (20 كيس)',
+      pack_barcode: '622100299',
+      pack_size: 20,
+      pack_price_piasters: 64000,
       min_stock: 15,
       is_active: true,
       updated_at: now,
@@ -131,6 +158,13 @@ export async function seedInitialArabicData(storeId = DEFAULT_STORE_ID): Promise
       barcode: '6221003',
       cost_piasters: 5800,
       price_piasters: 6800,
+      wholesale_min_qty: 6,
+      wholesale_price_piasters: 6400,
+      unit_name: 'زجاجة',
+      pack_name: 'كرتونة (12 زجاجة)',
+      pack_barcode: '622100399',
+      pack_size: 12,
+      pack_price_piasters: 76000,
       min_stock: 8,
       is_active: true,
       updated_at: now,
@@ -143,6 +177,7 @@ export async function seedInitialArabicData(storeId = DEFAULT_STORE_ID): Promise
       barcode: '6221004',
       cost_piasters: 3200,
       price_piasters: 3900,
+      unit_name: 'علبة',
       min_stock: 12,
       is_active: true,
       updated_at: now,

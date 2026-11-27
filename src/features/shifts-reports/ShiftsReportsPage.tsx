@@ -1,9 +1,21 @@
-import { useState, type FormEvent } from 'react';
+import { useState, useMemo, type FormEvent } from 'react';
 import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { BarChart3, Clock, Lock, Unlock, RotateCcw, Receipt, Wallet } from 'lucide-react';
+import {
+  BarChart3,
+  Clock,
+  Lock,
+  Unlock,
+  RotateCcw,
+  Receipt,
+  Wallet,
+  Calculator,
+  EyeOff,
+  TrendingUp,
+} from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
+import { recordAuditLog } from '../../core/security';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
@@ -15,14 +27,18 @@ interface ShiftsReportsPageProps {
   onOpenReturnForSale: (saleId: string) => void;
 }
 
+const DENOMINATIONS = [200, 100, 50, 20, 10, 5, 1] as const;
+
 export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProps) {
-  const { storeId, role, permissions } = useAuth();
+  const { storeId, role, userName, permissions } = useAuth();
   const { settings } = useSettings();
 
   const [cashierName, setCashierName] = useState('');
   const [openingCashInput, setOpeningCashInput] = useState('0');
   const [actualCashInput, setActualCashInput] = useState('');
   const [closingNotes, setClosingNotes] = useState('');
+  const [showDenomCounter, setShowDenomCounter] = useState(false);
+  const [denomCounts, setDenomCounts] = useState<Record<number, number>>({});
 
   const [expenseAmountInput, setExpenseAmountInput] = useState('');
   const [expenseCategory, setExpenseCategory] = useState('مصروفات تشغيل');
@@ -33,20 +49,47 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     [storeId],
   );
 
-  // إحصائيات الوردية المفتوحة فقط بمؤشر خفيف (بدون تحميل كل مبيعات السنة)
+  // إحصائيات دقيقة للوردية المفتوحة شاملة الدفع المختلط (Split) وصافي الربح (COGS)
   const openShiftStats = useLiveQuery(
     async () => {
-      if (!openShift) return { cashSales: 0, creditSales: 0, cashRefunds: 0, expenses: 0 };
+      if (!openShift) {
+        return {
+          cashSales: 0,
+          cardSales: 0,
+          creditSales: 0,
+          cogs: 0,
+          cashRefunds: 0,
+          expenses: 0,
+        };
+      }
+
+      const shiftSales = await db.sales.where('shift_id').equals(openShift.id).toArray();
+      const saleIds = shiftSales.map((s) => s.id);
 
       let cashSales = 0;
+      let cardSales = 0;
       let creditSales = 0;
-      await db.sales
-        .where('shift_id')
-        .equals(openShift.id)
-        .each((s) => {
-          if (s.payment_method === 'cash') cashSales += s.total_piasters;
-          else creditSales += s.total_piasters;
-        });
+
+      if (saleIds.length > 0) {
+        await db.payments
+          .where('sale_id')
+          .anyOf(saleIds)
+          .each((p) => {
+            if (p.method === 'cash') cashSales += p.amount_piasters;
+            else if (p.method === 'card') cardSales += p.amount_piasters;
+            else creditSales += p.amount_piasters;
+          });
+      }
+
+      let cogs = 0;
+      if (saleIds.length > 0) {
+        await db.sale_items
+          .where('sale_id')
+          .anyOf(saleIds)
+          .each((item) => {
+            cogs += Math.round(item.cost_piasters * item.qty);
+          });
+      }
 
       let cashRefunds = 0;
       await db.sale_returns
@@ -67,13 +110,12 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
           expenses += ex.amount_piasters;
         });
 
-      return { cashSales, creditSales, cashRefunds, expenses };
+      return { cashSales, cardSales, creditSales, cogs, cashRefunds, expenses };
     },
     [storeId, openShift?.id],
-    { cashSales: 0, creditSales: 0, cashRefunds: 0, expenses: 0 },
+    { cashSales: 0, cardSales: 0, creditSales: 0, cogs: 0, cashRefunds: 0, expenses: 0 },
   );
 
-  // 1. Pagination مفهرس لسجل الفواتير (15 فاتورة في الصفحة)
   const paginatedSales = usePaginatedDexie<Sale>({
     pageSize: 15,
     deps: [storeId],
@@ -88,7 +130,6 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
         .toArray(),
   });
 
-  // 2. Pagination مفهرس لسجل الورديات السابقة (10 ورديات في الصفحة)
   const paginatedShifts = usePaginatedDexie<Shift>({
     pageSize: 10,
     deps: [storeId],
@@ -110,6 +151,21 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
       openShiftStats.expenses
     : 0;
 
+  const grossShiftSales =
+    openShiftStats.cashSales + openShiftStats.cardSales + openShiftStats.creditSales;
+  const netShiftProfit =
+    grossShiftSales - openShiftStats.cogs - openShiftStats.cashRefunds - openShiftStats.expenses;
+
+  const denomTotalUnits = useMemo(
+    () => DENOMINATIONS.reduce((sum, note) => sum + note * Math.max(0, denomCounts[note] ?? 0), 0),
+    [denomCounts],
+  );
+
+  const applyDenomTotal = () => {
+    setActualCashInput(denomTotalUnits.toFixed(2));
+    setShowDenomCounter(false);
+  };
+
   const handleOpenShift = async (e: FormEvent) => {
     e.preventDefault();
     if (openShift) return;
@@ -117,7 +173,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     const shift: Shift = {
       id: crypto.randomUUID(),
       store_id: storeId,
-      opened_by_name: cashierName.trim() || 'كاشير الوردية',
+      opened_by_name: cashierName.trim() || userName || 'كاشير الوردية',
       status: 'open',
       opening_cash_piasters: Math.max(0, toPiasters(openingCashInput || 0)),
       actual_cash_piasters: null,
@@ -164,6 +220,8 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     if (!openShift) return;
 
     const actualCash = Math.max(0, toPiasters(actualCashInput || 0));
+    const variance = actualCash - expectedDrawerCash;
+
     const closed: Shift = {
       ...openShift,
       status: 'closed',
@@ -173,15 +231,26 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
       closed_at: new Date().toISOString(),
     };
 
-    await db.shifts.put(closed);
-    await enqueueOutbox('shifts', closed.id, closed as unknown as Record<string, unknown>);
+    await db.transaction('rw', [db.shifts, db.audit_logs, db.outbox], async () => {
+      await db.shifts.put(closed);
+      await enqueueOutbox('shifts', closed.id, closed as unknown as Record<string, unknown>);
+      await recordAuditLog({
+        storeId,
+        actorRole: role,
+        actorName: userName,
+        action: settings.blindShiftClose ? 'shift_blind_close' : 'shift_close',
+        entityId: closed.id,
+        details: `إغلاق وردية (${closed.opened_by_name}) — الفعلي: ${formatMoney(actualCash)} | الفارق: ${variance >= 0 ? '+' : ''}${formatMoney(variance)}`,
+      });
+    });
+
     void flushOutbox(false);
     setActualCashInput('');
     setClosingNotes('');
+    setDenomCounts({});
   };
 
-  const canSeeDrawerSummary =
-    role !== 'cashier' || settings.allowCashierShiftSummary || permissions.canViewFullReports;
+  const isBlindForCurrentUser = settings.blindShiftClose && role === 'cashier';
 
   return (
     <div className="space-y-5">
@@ -231,8 +300,16 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
           </form>
         ) : (
           <div className="space-y-4">
-            {canSeeDrawerSummary && (
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            {isBlindForCurrentUser ? (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold flex items-center gap-2">
+                <EyeOff className="w-4 h-4 text-amber-700 shrink-0" />
+                <span>
+                  وضع الجرد الأعمى مُفعّل: قُم بعدّ النقدية الفعلية في الدرج وإدخالها لإغلاق الوردية
+                  ومطابقتها تلقائياً.
+                </span>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-3">
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                   <span className="text-[11px] text-slate-500">العهدة الافتتاحية</span>
                   <p className="font-extrabold text-sm text-slate-800 mt-0.5">
@@ -245,10 +322,10 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                     +{formatMoney(openShiftStats.cashSales)}
                   </p>
                 </div>
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200">
-                  <span className="text-[11px] text-amber-700">مبيعات آجلة</span>
-                  <p className="font-extrabold text-sm text-amber-800 mt-0.5">
-                    {formatMoney(openShiftStats.creditSales)}
+                <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200">
+                  <span className="text-[11px] text-indigo-700">بطاقة / آجل</span>
+                  <p className="font-extrabold text-sm text-indigo-800 mt-0.5">
+                    {formatMoney(openShiftStats.cardSales + openShiftStats.creditSales)}
                   </p>
                 </div>
                 <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
@@ -259,14 +336,24 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                 </div>
                 <div className="p-3 rounded-xl bg-slate-900 text-white">
                   <span className="text-[11px] text-slate-300">المتوقع في الدرج</span>
-                  <p className="font-extrabold text-base text-emerald-400 mt-0.5">
+                  <p className="font-extrabold text-sm text-emerald-400 mt-0.5">
                     {formatMoney(expectedDrawerCash)} {settings.currencyLabel}
                   </p>
                 </div>
+                {permissions.canViewFullReports && (
+                  <div className="p-3 rounded-xl bg-emerald-900 text-white">
+                    <span className="text-[11px] text-emerald-200 flex items-center gap-1">
+                      <TrendingUp className="w-3 h-3" />
+                      صافي ربح الوردية
+                    </span>
+                    <p className="font-extrabold text-sm text-white mt-0.5">
+                      {formatMoney(netShiftProfit)} {settings.currencyLabel}
+                    </p>
+                  </div>
+                )}
               </div>
             )}
 
-            {/* تسجيل مصروف سريع من الدرج */}
             <form
               onSubmit={handleAddExpense}
               className="grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs"
@@ -305,20 +392,72 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
               </button>
             </form>
 
-            {/* إغلاق الوردية */}
+            {/* حاسبة عدّ فئات العملة */}
+            {showDenomCounter && (
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-extrabold text-slate-800">
+                    حاسبة عدّ أوراق النقدية في الدرج
+                  </span>
+                  <span className="font-extrabold text-emerald-700">
+                    المجموع: {denomTotalUnits.toFixed(2)} {settings.currencyLabel}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-7 gap-2">
+                  {DENOMINATIONS.map((note) => (
+                    <div key={note} className="bg-white p-2 rounded-lg border border-slate-200">
+                      <span className="block text-[10px] font-bold text-slate-500 mb-1">
+                        فئة {note}
+                      </span>
+                      <input
+                        type="number"
+                        min="0"
+                        value={denomCounts[note] || ''}
+                        onChange={(e) =>
+                          setDenomCounts((prev) => ({
+                            ...prev,
+                            [note]: Math.max(0, parseInt(e.target.value || '0', 10)),
+                          }))
+                        }
+                        placeholder="0"
+                        className="w-full p-1 rounded border border-slate-300 text-center font-bold"
+                      />
+                    </div>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={applyDenomTotal}
+                  className="px-4 py-1.5 rounded-lg bg-emerald-600 text-white font-bold"
+                >
+                  اعتماد المجموع في خانه الجرد الفعلي
+                </button>
+              </div>
+            )}
+
             <form
               onSubmit={handleCloseShift}
               className="pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-12 gap-2 text-xs"
             >
-              <input
-                type="number"
-                step="0.01"
-                required
-                placeholder={`الجرد الفعلي للنقدية في الدرج (${settings.currencyLabel}) *`}
-                value={actualCashInput}
-                onChange={(e) => setActualCashInput(e.target.value)}
-                className="sm:col-span-4 p-2.5 rounded-xl border border-rose-300 bg-rose-50/40 font-bold"
-              />
+              <div className="sm:col-span-4 flex gap-1.5">
+                <input
+                  type="number"
+                  step="0.01"
+                  required
+                  placeholder={`الجرد الفعلي للدرج (${settings.currencyLabel}) *`}
+                  value={actualCashInput}
+                  onChange={(e) => setActualCashInput(e.target.value)}
+                  className="flex-1 p-2.5 rounded-xl border border-rose-300 bg-rose-50/40 font-bold"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowDenomCounter((prev) => !prev)}
+                  title="عدّ فئات العملة"
+                  className="px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
+                >
+                  <Calculator className="w-4 h-4" />
+                </button>
+              </div>
               <input
                 type="text"
                 placeholder="ملاحظات إغلاق الوردية..."
@@ -338,7 +477,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
         )}
       </div>
 
-      {/* سجل الفواتير مع Pagination */}
+      {/* سجل الفواتير */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800 flex items-center gap-2">
           <Receipt className="w-4 h-4 text-emerald-600" />
@@ -374,7 +513,13 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                           : 'bg-amber-50 text-amber-700'
                       }`}
                     >
-                      {sale.payment_method === 'cash' ? 'نقدي' : 'آجل'}
+                      {sale.payment_method === 'cash'
+                        ? 'نقدي'
+                        : sale.payment_method === 'card'
+                          ? 'بطاقة'
+                          : sale.payment_method === 'split'
+                            ? 'مختلط'
+                            : 'آجل'}
                     </span>
                   </td>
                   <td className="p-3 font-extrabold text-slate-800">
@@ -415,7 +560,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
         />
       </div>
 
-      {/* سجل الورديات السابقة مع Pagination */}
+      {/* سجل الورديات السابقة */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800 flex items-center gap-2">
           <BarChart3 className="w-4 h-4 text-indigo-600" />

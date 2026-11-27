@@ -53,30 +53,36 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       osc.start();
       osc.stop(ctx.currentTime + 0.08);
     } catch {
-      // تجاهل في حال حظر المتصفح للصوت قبل التفاعل
+      // تجاهل حظر الصوت قبل تفاعل المستخدم
     }
   }, [settings.enableScannerBeep]);
 
   const exportBackupJson = useCallback(async () => {
     const payload = {
       exported_at: new Date().toISOString(),
-      version: 2,
+      version: 3,
       products: await db.products.toArray(),
       sales: await db.sales.toArray(),
       sale_items: await db.sale_items.toArray(),
+      sale_returns: await db.sale_returns.toArray(),
       payments: await db.payments.toArray(),
       stock_movements: await db.stock_movements.toArray(),
       customers: await db.customers.toArray(),
       customer_ledger: await db.customer_ledger.toArray(),
+      suppliers: await db.suppliers.toArray(),
+      purchase_invoices: await db.purchase_invoices.toArray(),
+      supplier_ledger: await db.supplier_ledger.toArray(),
       shifts: await db.shifts.toArray(),
       shift_expenses: await db.shift_expenses.toArray(),
+      audit_logs: await db.audit_logs.toArray(),
+      held_carts: await db.held_carts.toArray(),
     };
 
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `pos-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `pos-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
   }, []);
@@ -86,7 +92,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       const text = await file.text();
       const data = JSON.parse(text) as Record<string, unknown[]>;
       if (!Array.isArray(data.products)) {
-        return { ok: false, message: 'ملف النسخة الاحتياطية غير صالح' };
+        return { ok: false, message: 'ملف النسخة الاحتياطية غير صالح أو تالف' };
       }
 
       await db.transaction(
@@ -95,31 +101,48 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
           db.products,
           db.sales,
           db.sale_items,
+          db.sale_returns,
           db.payments,
           db.stock_movements,
           db.customers,
           db.customer_ledger,
+          db.suppliers,
+          db.purchase_invoices,
+          db.supplier_ledger,
           db.shifts,
           db.shift_expenses,
+          db.audit_logs,
+          db.held_carts,
         ],
         async () => {
           if (Array.isArray(data.products)) await db.products.bulkPut(data.products as never[]);
           if (Array.isArray(data.sales)) await db.sales.bulkPut(data.sales as never[]);
           if (Array.isArray(data.sale_items))
             await db.sale_items.bulkPut(data.sale_items as never[]);
+          if (Array.isArray(data.sale_returns))
+            await db.sale_returns.bulkPut(data.sale_returns as never[]);
           if (Array.isArray(data.payments)) await db.payments.bulkPut(data.payments as never[]);
           if (Array.isArray(data.stock_movements))
             await db.stock_movements.bulkPut(data.stock_movements as never[]);
           if (Array.isArray(data.customers)) await db.customers.bulkPut(data.customers as never[]);
           if (Array.isArray(data.customer_ledger))
             await db.customer_ledger.bulkPut(data.customer_ledger as never[]);
+          if (Array.isArray(data.suppliers)) await db.suppliers.bulkPut(data.suppliers as never[]);
+          if (Array.isArray(data.purchase_invoices))
+            await db.purchase_invoices.bulkPut(data.purchase_invoices as never[]);
+          if (Array.isArray(data.supplier_ledger))
+            await db.supplier_ledger.bulkPut(data.supplier_ledger as never[]);
           if (Array.isArray(data.shifts)) await db.shifts.bulkPut(data.shifts as never[]);
           if (Array.isArray(data.shift_expenses))
             await db.shift_expenses.bulkPut(data.shift_expenses as never[]);
+          if (Array.isArray(data.audit_logs))
+            await db.audit_logs.bulkPut(data.audit_logs as never[]);
+          if (Array.isArray(data.held_carts))
+            await db.held_carts.bulkPut(data.held_carts as never[]);
         },
       );
 
-      return { ok: true, message: 'تمت استعادة النسخة الاحتياطية بنجاح!' };
+      return { ok: true, message: 'تمت استعادة كافة جداول النظام بنجاح!' };
     } catch {
       return { ok: false, message: 'تعذر قراءة الملف — تأكد أنه بصيغة JSON صحيحة' };
     }

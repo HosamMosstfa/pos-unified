@@ -1,10 +1,22 @@
 import { useState, type FormEvent } from 'react';
 import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { Package, Plus, Search, Edit3, CheckCircle2, X, Power } from 'lucide-react';
+import {
+  Package,
+  Plus,
+  Search,
+  Edit3,
+  CheckCircle2,
+  AlertCircle,
+  X,
+  Power,
+  Layers,
+  CalendarClock,
+} from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { getStockMapForProductIds } from '../../infrastructure/db/aggregators';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
+import { recordAuditLog } from '../../core/security';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
@@ -13,7 +25,7 @@ import type { Product, StockMovement } from '../../core/types';
 import { formatMoney, toPiasters } from '../../core/money';
 
 export function ProductsPage() {
-  const { storeId } = useAuth();
+  const { storeId, role, userName } = useAuth();
   const { settings } = useSettings();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -27,9 +39,26 @@ export function ProductsPage() {
   const [priceInput, setPriceInput] = useState('');
   const [minStockInput, setMinStockInput] = useState('5');
   const [initialStockInput, setInitialStockInput] = useState('0');
+
+  const [wholesaleMinQtyInput, setWholesaleMinQtyInput] = useState('');
+  const [wholesalePriceInput, setWholesalePriceInput] = useState('');
+  const [packName, setPackName] = useState('');
+  const [packBarcode, setPackBarcode] = useState('');
+  const [packSizeInput, setPackSizeInput] = useState('');
+  const [packPriceInput, setPackPriceInput] = useState('');
+  const [expiryDate, setExpiryDate] = useState('');
+
+  const [modalError, setModalError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Pagination مفهرس للأصناف
+  const [{ todayIso, thirtyDaysLaterIso }] = useState(() => {
+    const now = Date.now();
+    return {
+      todayIso: new Date(now).toISOString().slice(0, 10),
+      thirtyDaysLaterIso: new Date(now + 30 * 86400000).toISOString().slice(0, 10),
+    };
+  });
+
   const paginatedProducts = usePaginatedDexie<Product>({
     pageSize: 20,
     searchQuery,
@@ -51,13 +80,13 @@ export function ProductsPage() {
           (p) =>
             p.name.toLowerCase().includes(lower) ||
             p.barcode.includes(lower) ||
+            (p.pack_barcode ?? '').includes(lower) ||
             p.category.toLowerCase().includes(lower),
         )
         .toArray();
     },
   });
 
-  // حساب رصيد المخزون للـ 20 صنف المعروضين فقط
   const pageStockMap = useLiveQuery(
     () =>
       getStockMapForProductIds(
@@ -70,6 +99,7 @@ export function ProductsPage() {
 
   const openAddModal = () => {
     setEditingProduct(null);
+    setModalError(null);
     setName('');
     setCategory('عام');
     setBarcode(String(Math.floor(1000000 + Math.random() * 9000000)));
@@ -77,11 +107,19 @@ export function ProductsPage() {
     setPriceInput('');
     setMinStockInput('5');
     setInitialStockInput('0');
+    setWholesaleMinQtyInput('');
+    setWholesalePriceInput('');
+    setPackName('');
+    setPackBarcode('');
+    setPackSizeInput('');
+    setPackPriceInput('');
+    setExpiryDate('');
     setModalOpen(true);
   };
 
   const openEditModal = (product: Product) => {
     setEditingProduct(product);
+    setModalError(null);
     setName(product.name);
     setCategory(product.category);
     setBarcode(product.barcode);
@@ -89,25 +127,83 @@ export function ProductsPage() {
     setPriceInput((product.price_piasters / 100).toFixed(2));
     setMinStockInput(String(product.min_stock));
     setInitialStockInput('0');
+    setWholesaleMinQtyInput(product.wholesale_min_qty ? String(product.wholesale_min_qty) : '');
+    setWholesalePriceInput(
+      product.wholesale_price_piasters ? (product.wholesale_price_piasters / 100).toFixed(2) : '',
+    );
+    setPackName(product.pack_name ?? '');
+    setPackBarcode(product.pack_barcode ?? '');
+    setPackSizeInput(product.pack_size ? String(product.pack_size) : '');
+    setPackPriceInput(
+      product.pack_price_piasters ? (product.pack_price_piasters / 100).toFixed(2) : '',
+    );
+    setExpiryDate(product.nearest_expiry_date ?? product.expiry_date ?? '');
     setModalOpen(true);
   };
 
   const handleSaveProduct = async (e: FormEvent) => {
     e.preventDefault();
+    setModalError(null);
+
     const cleanName = name.trim();
     if (!cleanName) return;
+
+    const cleanBarcode = barcode.trim() || String(Date.now());
+    const cleanPackBarcode = packBarcode.trim();
+
+    if (cleanPackBarcode && cleanBarcode === cleanPackBarcode) {
+      setModalError('باركود الكرتونة يجب أن يختلف عن باركود القطعة');
+      return;
+    }
+
+    const duplicate = await db.products
+      .where('store_id')
+      .equals(storeId)
+      .filter(
+        (p) =>
+          p.id !== editingProduct?.id &&
+          (p.barcode === cleanBarcode ||
+            p.pack_barcode === cleanBarcode ||
+            (Boolean(cleanPackBarcode) &&
+              (p.barcode === cleanPackBarcode || p.pack_barcode === cleanPackBarcode))),
+      )
+      .first();
+
+    if (duplicate) {
+      setModalError(`هذا الباركود مستخدم بالفعل للصنف: (${duplicate.name})`);
+      return;
+    }
 
     const now = new Date().toISOString();
     const costPiasters = Math.max(0, toPiasters(costInput || 0));
     const pricePiasters = Math.max(0, toPiasters(priceInput || 0));
     const minStock = Math.max(0, parseInt(minStockInput || '0', 10));
 
+    const wholesaleMinQty = parseInt(wholesaleMinQtyInput || '0', 10);
+    const wholesalePricePiasters = toPiasters(wholesalePriceInput || 0);
+    const packSize = parseInt(packSizeInput || '0', 10);
+    const packPricePiasters = toPiasters(packPriceInput || 0);
+    const cleanExpiry = expiryDate.trim() || undefined;
+
+    const extraFields: Partial<Product> = {
+      wholesale_min_qty: wholesaleMinQty > 1 ? wholesaleMinQty : undefined,
+      wholesale_price_piasters:
+        wholesaleMinQty > 1 && wholesalePricePiasters > 0 ? wholesalePricePiasters : undefined,
+      pack_name: packName.trim() || undefined,
+      pack_barcode: cleanPackBarcode || undefined,
+      pack_size: packSize > 1 ? packSize : undefined,
+      pack_price_piasters: packSize > 1 && packPricePiasters > 0 ? packPricePiasters : undefined,
+      expiry_date: cleanExpiry,
+      nearest_expiry_date: cleanExpiry,
+    };
+
     if (editingProduct) {
       const updated: Product = {
         ...editingProduct,
+        ...extraFields,
         name: cleanName,
         category: category.trim() || 'عام',
-        barcode: barcode.trim() || editingProduct.barcode,
+        barcode: cleanBarcode,
         cost_piasters: costPiasters,
         price_piasters: pricePiasters,
         min_stock: minStock,
@@ -115,6 +211,21 @@ export function ProductsPage() {
       };
       await db.products.put(updated);
       await enqueueOutbox('products', updated.id, updated as unknown as Record<string, unknown>);
+
+      if (
+        editingProduct.price_piasters !== pricePiasters ||
+        editingProduct.cost_piasters !== costPiasters
+      ) {
+        await recordAuditLog({
+          storeId,
+          actorRole: role,
+          actorName: userName,
+          action: 'price_change',
+          entityId: updated.id,
+          details: `تعديل سعر (${updated.name}): البيع من ${formatMoney(editingProduct.price_piasters)} إلى ${formatMoney(pricePiasters)}`,
+        });
+      }
+
       setFeedback(`تم تحديث الصنف (${updated.name}) بنجاح`);
     } else {
       const newProduct: Product = {
@@ -122,12 +233,13 @@ export function ProductsPage() {
         store_id: storeId,
         name: cleanName,
         category: category.trim() || 'عام',
-        barcode: barcode.trim() || String(Date.now()),
+        barcode: cleanBarcode,
         cost_piasters: costPiasters,
         price_piasters: pricePiasters,
         min_stock: minStock,
         is_active: true,
         updated_at: now,
+        ...extraFields,
       };
 
       const initialQty = Math.max(0, parseInt(initialStockInput || '0', 10));
@@ -172,17 +284,17 @@ export function ProductsPage() {
   };
 
   return (
-    <div className="space-y-4">
-      <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+    <div className="h-full w-full flex flex-col min-h-0 overflow-hidden gap-3">
+      <div className="shrink-0 bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">
-          <Package className="w-5 h-5 text-emerald-600" />
-          <h2 className="font-extrabold text-slate-800 text-base">
-            إدارة الأصناف والأسعار ({paginatedProducts.totalItems})
+          <Package className="w-5 h-5 text-emerald-600 shrink-0" />
+          <h2 className="font-extrabold text-slate-800 text-sm sm:text-base">
+            إدارة الأصناف والوحدات ({paginatedProducts.totalItems})
           </h2>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 flex-1 max-w-md justify-end">
-          <div className="relative flex-1 min-w-45">
+          <div className="relative flex-1 min-w-44">
             <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
@@ -191,7 +303,7 @@ export function ProductsPage() {
                 setSearchQuery(e.target.value);
                 paginatedProducts.setPage(1);
               }}
-              placeholder="بحث بالاسم أو الباركود أو التصنيف..."
+              placeholder="بحث بالاسم أو باركود القطعة أو الكرتونة..."
               className="w-full pr-9 pl-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none"
             />
           </div>
@@ -199,7 +311,7 @@ export function ProductsPage() {
           <button
             type="button"
             onClick={openAddModal}
-            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5"
+            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shrink-0"
           >
             <Plus className="w-4 h-4" />
             صنف جديد
@@ -208,25 +320,25 @@ export function ProductsPage() {
       </div>
 
       {feedback && (
-        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+        <div className="shrink-0 p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           <span>{feedback}</span>
         </div>
       )}
 
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
-            <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+      <div className="flex-1 min-h-0 flex flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <div className="flex-1 min-h-0 overflow-auto custom-scrollbar">
+          <table className="w-full text-xs text-right border-collapse">
+            <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 border-b border-slate-200 shadow-sm">
               <tr>
-                <th className="p-3">الصنف</th>
-                <th className="p-3">التصنيف</th>
-                <th className="p-3">الباركود</th>
-                <th className="p-3">سعر التكلفة</th>
-                <th className="p-3">سعر البيع</th>
-                <th className="p-3">الربح للقطعة</th>
-                <th className="p-3 text-center">المخزون</th>
-                <th className="p-3 text-center">إجراءات</th>
+                <th className="p-3 whitespace-nowrap">الصنف والوحدات</th>
+                <th className="p-3 whitespace-nowrap">التصنيف</th>
+                <th className="p-3 whitespace-nowrap">الباركود</th>
+                <th className="p-3 whitespace-nowrap">التكلفة</th>
+                <th className="p-3 whitespace-nowrap">سعر البيع / الجملة</th>
+                <th className="p-3 whitespace-nowrap">الصلاحية</th>
+                <th className="p-3 text-center whitespace-nowrap">المخزون</th>
+                <th className="p-3 text-center whitespace-nowrap">إجراءات</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -239,32 +351,72 @@ export function ProductsPage() {
               ) : (
                 paginatedProducts.items.map((p) => {
                   const stock = pageStockMap[p.id] ?? 0;
-                  const margin = p.price_piasters - p.cost_piasters;
                   const active = p.is_active !== false;
+                  const productExpiry = p.nearest_expiry_date ?? p.expiry_date;
+                  const isExpired = Boolean(productExpiry) && productExpiry! < todayIso;
+                  const isExpiringSoon =
+                    Boolean(productExpiry) && !isExpired && productExpiry! <= thirtyDaysLaterIso;
 
                   return (
                     <tr
                       key={p.id}
                       style={{ contentVisibility: 'auto' }}
-                      className={active ? '' : 'opacity-50 bg-slate-50'}
+                      className={active ? 'hover:bg-slate-50/70' : 'opacity-50 bg-slate-50'}
                     >
-                      <td className="p-3 font-bold text-slate-800">{p.name}</td>
-                      <td className="p-3">
+                      <td className="p-3 min-w-44">
+                        <p className="font-bold text-slate-800">{p.name}</p>
+                        {p.pack_name && p.pack_size && (
+                          <span className="inline-flex items-center gap-1 mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">
+                            <Layers className="w-3 h-3" />
+                            {p.pack_name} = {p.pack_size} قطعة
+                          </span>
+                        )}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
                         <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600">
                           {p.category}
                         </span>
                       </td>
-                      <td className="p-3 font-mono text-slate-600">{p.barcode}</td>
-                      <td className="p-3 text-slate-600">
+                      <td className="p-3 font-mono text-slate-600 whitespace-nowrap">
+                        <div>{p.barcode}</div>
+                        {p.pack_barcode && (
+                          <div className="text-[10px] text-indigo-600">
+                            كرتونة: {p.pack_barcode}
+                          </div>
+                        )}
+                      </td>
+                      <td className="p-3 text-slate-600 whitespace-nowrap">
                         {formatMoney(p.cost_piasters)} {settings.currencyLabel}
                       </td>
-                      <td className="p-3 font-extrabold text-emerald-700">
-                        {formatMoney(p.price_piasters)} {settings.currencyLabel}
+                      <td className="p-3 whitespace-nowrap">
+                        <div className="font-extrabold text-emerald-700">
+                          {formatMoney(p.price_piasters)} {settings.currencyLabel}
+                        </div>
+                        {p.wholesale_price_piasters && p.wholesale_min_qty && (
+                          <div className="text-[10px] font-bold text-amber-700">
+                            جملة ({p.wholesale_min_qty}+): {formatMoney(p.wholesale_price_piasters)}
+                          </div>
+                        )}
                       </td>
-                      <td className="p-3 font-bold text-indigo-700">
-                        {formatMoney(margin)} {settings.currencyLabel}
+                      <td className="p-3 whitespace-nowrap">
+                        {!productExpiry ? (
+                          <span className="text-slate-400">-</span>
+                        ) : (
+                          <span
+                            className={`px-2 py-0.5 rounded-full font-bold inline-flex items-center gap-1 ${
+                              isExpired
+                                ? 'bg-rose-100 text-rose-700'
+                                : isExpiringSoon
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            <CalendarClock className="w-3 h-3" />
+                            {productExpiry}
+                          </span>
+                        )}
                       </td>
-                      <td className="p-3 text-center">
+                      <td className="p-3 text-center whitespace-nowrap">
                         <span
                           className={`px-2 py-0.5 rounded-full font-bold ${
                             stock <= p.min_stock
@@ -275,7 +427,7 @@ export function ProductsPage() {
                           {stock}
                         </span>
                       </td>
-                      <td className="p-3">
+                      <td className="p-3 whitespace-nowrap">
                         <div className="flex items-center justify-center gap-1.5">
                           <button
                             type="button"
@@ -307,22 +459,24 @@ export function ProductsPage() {
           </table>
         </div>
 
-        <PaginationBar
-          page={paginatedProducts.page}
-          totalPages={paginatedProducts.totalPages}
-          totalItems={paginatedProducts.totalItems}
-          pageSize={paginatedProducts.pageSize}
-          onPageChange={paginatedProducts.setPage}
-          onPageSizeChange={paginatedProducts.setPageSize}
-        />
+        <div className="shrink-0 border-t border-slate-200 bg-white">
+          <PaginationBar
+            page={paginatedProducts.page}
+            totalPages={paginatedProducts.totalPages}
+            totalItems={paginatedProducts.totalItems}
+            pageSize={paginatedProducts.pageSize}
+            onPageChange={paginatedProducts.setPage}
+            onPageSizeChange={paginatedProducts.setPageSize}
+          />
+        </div>
       </div>
 
       {modalOpen && (
-        <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-4">
+        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-xl w-full p-4 sm:p-5 shadow-xl space-y-4 max-h-[92dvh] overflow-y-auto custom-scrollbar">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="font-extrabold text-slate-800">
-                {editingProduct ? 'تعديل بيانات الصنف' : 'إضافة صنف جديد'}
+              <h3 className="font-extrabold text-slate-800 text-sm sm:text-base">
+                {editingProduct ? 'تعديل بيانات الصنف والوحدات' : 'إضافة صنف جديد'}
               </h3>
               <button
                 type="button"
@@ -332,6 +486,13 @@ export function ProductsPage() {
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {modalError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{modalError}</span>
+              </div>
+            )}
 
             <form onSubmit={handleSaveProduct} className="space-y-3 text-xs">
               <div>
@@ -345,7 +506,7 @@ export function ProductsPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label className="block font-bold text-slate-600 mb-1">التصنيف</label>
                   <input
@@ -356,7 +517,7 @@ export function ProductsPage() {
                   />
                 </div>
                 <div>
-                  <label className="block font-bold text-slate-600 mb-1">الباركود</label>
+                  <label className="block font-bold text-slate-600 mb-1">باركود القطعة</label>
                   <input
                     type="text"
                     value={barcode}
@@ -364,12 +525,21 @@ export function ProductsPage() {
                     className="w-full p-2.5 rounded-xl border border-slate-300 font-mono"
                   />
                 </div>
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">أقرب صلاحية</label>
+                  <input
+                    type="date"
+                    value={expiryDate}
+                    onChange={(e) => setExpiryDate(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-slate-300"
+                  />
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div>
                   <label className="block font-bold text-slate-600 mb-1">
-                    سعر التكلفة ({settings.currencyLabel})
+                    التكلفة ({settings.currencyLabel})
                   </label>
                   <input
                     type="number"
@@ -383,7 +553,7 @@ export function ProductsPage() {
                 </div>
                 <div>
                   <label className="block font-bold text-slate-600 mb-1">
-                    سعر البيع ({settings.currencyLabel})
+                    سعر القطاعي ({settings.currencyLabel})
                   </label>
                   <input
                     type="number"
@@ -395,13 +565,8 @@ export function ProductsPage() {
                     className="w-full p-2.5 rounded-xl border border-slate-300"
                   />
                 </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
                 <div>
-                  <label className="block font-bold text-slate-600 mb-1">
-                    حد التنبيه (أقل كمية)
-                  </label>
+                  <label className="block font-bold text-slate-600 mb-1">حد الطلب</label>
                   <input
                     type="number"
                     min="0"
@@ -412,7 +577,7 @@ export function ProductsPage() {
                 </div>
                 {!editingProduct && (
                   <div>
-                    <label className="block font-bold text-slate-600 mb-1">الكمية الافتتاحية</label>
+                    <label className="block font-bold text-slate-600 mb-1">الرصيد الافتتاحي</label>
                     <input
                       type="number"
                       min="0"
@@ -424,11 +589,75 @@ export function ProductsPage() {
                 )}
               </div>
 
+              <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+                <p className="font-bold text-amber-900">
+                  تسعير الجملة التلقائي (اختياري — يُطبق تلقائياً بالكاشير)
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="number"
+                    min="2"
+                    placeholder="أقل كمية للجملة (مثال: 6)"
+                    value={wholesaleMinQtyInput}
+                    onChange={(e) => setWholesaleMinQtyInput(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-amber-300 bg-white"
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder={`سعر الجملة للقطعة (${settings.currencyLabel})`}
+                    value={wholesalePriceInput}
+                    onChange={(e) => setWholesalePriceInput(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-amber-300 bg-white"
+                  />
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2">
+                <p className="font-bold text-indigo-900">
+                  وحدة البيع الكبرى (كرتونة / علبة — بباركود مستقل)
+                </p>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <input
+                    type="text"
+                    placeholder="الاسم (كرتونة)"
+                    value={packName}
+                    onChange={(e) => setPackName(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-indigo-300 bg-white"
+                  />
+                  <input
+                    type="text"
+                    placeholder="باركود الكرتونة"
+                    value={packBarcode}
+                    onChange={(e) => setPackBarcode(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-indigo-300 bg-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    min="2"
+                    placeholder="عدد القطع"
+                    value={packSizeInput}
+                    onChange={(e) => setPackSizeInput(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-indigo-300 bg-white"
+                  />
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    placeholder="سعر الكرتونة"
+                    value={packPriceInput}
+                    onChange={(e) => setPackPriceInput(e.target.value)}
+                    className="w-full p-2 rounded-lg border border-indigo-300 bg-white"
+                  />
+                </div>
+              </div>
+
               <button
                 type="submit"
                 className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm"
               >
-                حفظ البيانات
+                حفظ بيانات الصنف
               </button>
             </form>
           </div>

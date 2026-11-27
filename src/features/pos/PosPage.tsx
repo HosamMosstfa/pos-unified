@@ -32,8 +32,13 @@ import {
 import { useBarcodeScanner } from '../../infrastructure/hardware/useBarcodeScanner';
 import { Receipt80mm } from '../../infrastructure/print/Receipt80mm';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
-import { verifyManagerPin, recordAuditLog } from '../../core/security';
-import { calculateVatPiasters } from '../../core/taxAndQr';
+import {
+  checkManagerPin,
+  describePinFailure,
+  isPinConfigured,
+  recordAuditLog,
+} from '../../core/security';
+import { computeCartTax, reserveInvoiceNumber } from '../../core/invoicing';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
@@ -55,6 +60,12 @@ interface PosPageProps {
   offlineSimulated: boolean;
 }
 
+function getPackUnitPrice(product: Product): number | undefined {
+  return product.pack_size && product.pack_size > 0 && product.pack_price_piasters
+    ? Math.round(product.pack_price_piasters / product.pack_size)
+    : undefined;
+}
+
 export function PosPage({ offlineSimulated }: PosPageProps) {
   const { storeId, storeName, role, userName } = useAuth();
   const { settings, playBeep } = useSettings();
@@ -66,6 +77,10 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   const [mobilePane, setMobilePane] = useState<'catalog' | 'cart'>('catalog');
 
   const [cart, setCart] = useState<CartItem[]>([]);
+  const cartRef = useRef<CartItem[]>([]);
+  useEffect(() => {
+    cartRef.current = cart;
+  }, [cart]);
   const [discountInput, setDiscountInput] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'card' | 'credit' | 'split'>('cash');
   const [selectedCustomerId, setSelectedCustomerId] = useState('');
@@ -90,10 +105,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     tenderedPiasters?: number;
     changePiasters?: number;
   } | null>(null);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('touch-large', Boolean(settings.touchLargeMode));
-  }, [settings.touchLargeMode]);
 
   const categories = useLiveQuery(
     async () => {
@@ -122,7 +133,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   );
 
   const paginatedCatalog = usePaginatedDexie<Product>({
-    pageSize: 16,
+    pageSize: 24,
     searchQuery: catalogSearch,
     deps: [storeId, selectedCategory],
     countTotal: () => {
@@ -234,14 +245,16 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   const addToCart = useCallback(
     (product: Product, qtyToAdd = 1, packOverridePrice?: number, unitLabel?: string) => {
       playBeep();
-      setFeedback(null);
       setCart((prev) => {
         const existing = prev.find((i) => i.product.id === product.id);
         const nextQty = Number(((existing?.qty ?? 0) + qtyToAdd).toFixed(3));
+        // لو السطر ده أصلاً كرتونة، نحافظ على سعر الكرتونة حتى لو الإضافة بالقطعة
+        const effectiveOverride =
+          packOverridePrice ?? (existing?.unitLabel ? getPackUnitPrice(product) : undefined);
         const { effectivePrice, isWholesaleApplied } = resolveLinePricing(
           product,
           nextQty,
-          packOverridePrice,
+          effectiveOverride,
         );
         const pricedProduct: Product = { ...product, price_piasters: effectivePrice };
 
@@ -261,6 +274,35 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       });
     },
     [playBeep, resolveLinePricing],
+  );
+
+  /** إضافة صنف للسلة بعد فحص الصلاحية والرصيد (للمسح وللضغط من الكتالوج). */
+  const tryAddProduct = useCallback(
+    async (product: Product, qty: number, packOverridePrice?: number, unitLabel?: string) => {
+      const todayIso = new Date().toLocaleDateString('en-CA');
+      const productExpiry = product.nearest_expiry_date ?? product.expiry_date;
+      if (productExpiry && productExpiry < todayIso) {
+        setFeedback({
+          type: 'error',
+          text: `ممنوع البيع: الصنف (${product.name}) منتهي الصلاحية (${productExpiry})`,
+        });
+        return;
+      }
+
+      const stock = await getSingleProductStock(storeId, product.id);
+      const inCart = cartRef.current.find((i) => i.product.id === product.id)?.qty ?? 0;
+      if (stock < inCart + qty) {
+        setFeedback({
+          type: 'error',
+          text: `تنبيه: رصيد (${product.name}) ${stock} فقط، والمطلوب ${Number((inCart + qty).toFixed(3))}`,
+        });
+      } else {
+        setFeedback(null);
+      }
+
+      addToCart(product, qty, packOverridePrice, unitLabel);
+    },
+    [storeId, addToCart],
   );
 
   const processScannedCode = useCallback(
@@ -313,30 +355,11 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         return;
       }
 
-      const todayIso = new Date().toISOString().slice(0, 10);
-      const productExpiry = product.nearest_expiry_date ?? product.expiry_date;
-      if (productExpiry && productExpiry < todayIso) {
-        setFeedback({
-          type: 'error',
-          text: `ممنوع البيع: الصنف (${product.name}) منتهي الصلاحية (${productExpiry})`,
-        });
-        setBarcodeQuery('');
-        return;
-      }
-
-      const stock = await getSingleProductStock(storeId, product.id);
-      if (stock < parsedQty) {
-        setFeedback({
-          type: 'error',
-          text: `تنبيه: رصيد (${product.name}) في المخزن (${stock}) أقل من الكمية المطلوبة`,
-        });
-      }
-
-      addToCart(product, parsedQty, packOverridePrice, scannedUnitLabel);
+      await tryAddProduct(product, parsedQty, packOverridePrice, scannedUnitLabel);
       setBarcodeQuery('');
       barcodeInputRef.current?.focus();
     },
-    [settings.scaleBarcodePrefix, storeId, addToCart],
+    [settings.scaleBarcodePrefix, storeId, tryAddProduct],
   );
 
   useBarcodeScanner((code) => {
@@ -369,7 +392,20 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     }
 
     const originalProduct = (await db.products.get(productId)) ?? targetItem.product;
-    const { effectivePrice, isWholesaleApplied } = resolveLinePricing(originalProduct, nextQty);
+    const { effectivePrice, isWholesaleApplied } = resolveLinePricing(
+      originalProduct,
+      nextQty,
+      targetItem.unitLabel ? getPackUnitPrice(originalProduct) : undefined,
+    );
+    if (delta > 0) {
+      const stock = await getSingleProductStock(storeId, productId);
+      if (stock < nextQty) {
+        setFeedback({
+          type: 'error',
+          text: `تنبيه: رصيد (${originalProduct.name}) ${stock} فقط، والمطلوب ${nextQty}`,
+        });
+      }
+    }
 
     setCart((prev) =>
       prev.map((item) =>
@@ -395,17 +431,27 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     return Math.min(subtotalPiasters, raw);
   }, [discountInput, subtotalPiasters]);
 
-  const netAfterDiscountPiasters = Math.max(0, subtotalPiasters - discountPiasters);
-
-  const vatBreakdown = useMemo(
+  // ضريبة كل صنف بنسبته (الصنف المعفي = 0، وغير المحدد = النسبة العامة)
+  const cartTax = useMemo(
     () =>
-      calculateVatPiasters(
-        netAfterDiscountPiasters,
+      computeCartTax(
+        cart.map((item) => ({
+          id: item.product.id,
+          pricePiasters: item.product.price_piasters,
+          qty: item.qty,
+          vatPercent: item.product.vat_percent,
+        })),
+        discountPiasters,
         settings.vatPercent,
         settings.vatIncludedInPrice,
       ),
-    [netAfterDiscountPiasters, settings.vatPercent, settings.vatIncludedInPrice],
+    [cart, discountPiasters, settings.vatPercent, settings.vatIncludedInPrice],
   );
+
+  const vatBreakdown = {
+    vatPiasters: cartTax.vatPiasters,
+    grandTotalPiasters: cartTax.grandTotalPiasters,
+  };
 
   const totalPiasters = vatBreakdown.grandTotalPiasters;
 
@@ -471,6 +517,13 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       const discountPercent =
         subtotalPiasters > 0 ? (discountPiasters / subtotalPiasters) * 100 : 0;
       if (role === 'cashier' && discountPercent > 15 && !managerApproved) {
+        if (!isPinConfigured(settings.managerPinHash)) {
+          setFeedback({
+            type: 'error',
+            text: 'الخصم أكتر من 15% محتاج موافقة المدير، ولسه مفيش PIN مضبوط. المالك يضبطه من الإعدادات.',
+          });
+          return;
+        }
         setPendingPrintAfterPin(shouldPrint);
         setPinInput('');
         setPinModalOpen(true);
@@ -490,6 +543,41 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           text: `مجموع الدفع المختلط (${formatMoney(splitBreakdown.sum)}) لا يساوي صافي الفاتورة (${formatMoney(totalPiasters)})`,
         });
         return;
+      }
+
+      if (
+        paymentMethod === 'cash' &&
+        tenderedInput.trim() !== '' &&
+        tenderedPiasters < totalPiasters
+      ) {
+        setFeedback({
+          type: 'error',
+          text: `المبلغ المدفوع (${formatMoney(tenderedPiasters)}) أقل من الإجمالي (${formatMoney(totalPiasters)})`,
+        });
+        return;
+      }
+
+      // فحص الرصيد وقت الحفظ (الكاشير ممنوع يبيع بالسالب، المدير يقدر بعد تأكيد)
+      const requiredByProduct = new Map<string, { name: string; qty: number }>();
+      for (const item of cart) {
+        const prev = requiredByProduct.get(item.product.id);
+        requiredByProduct.set(item.product.id, {
+          name: item.product.name,
+          qty: Number(((prev?.qty ?? 0) + item.qty).toFixed(3)),
+        });
+      }
+      const shortages: string[] = [];
+      for (const [productId, need] of requiredByProduct) {
+        const stock = await getSingleProductStock(storeId, productId);
+        if (stock < need.qty) shortages.push(`${need.name} (متاح ${stock}، مطلوب ${need.qty})`);
+      }
+      if (shortages.length > 0) {
+        const text = `الرصيد لا يكفي: ${shortages.join('، ')}`;
+        if (role === 'cashier') {
+          setFeedback({ type: 'error', text });
+          return;
+        }
+        if (!window.confirm(`${text}\nتأكيد البيع بالسالب؟`)) return;
       }
 
       let customer: Customer | undefined;
@@ -530,7 +618,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         sync_status: 'pending',
       };
 
-      const saleItemsRecords: SaleItem[] = cart.map((item) => ({
+      const saleItemsRecords: SaleItem[] = cart.map((item, idx) => ({
         id: crypto.randomUUID(),
         store_id: storeId,
         sale_id: saleId,
@@ -539,6 +627,8 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         qty: item.qty,
         price_piasters: item.product.price_piasters,
         cost_piasters: item.product.cost_piasters,
+        vat_percent: cartTax.lines[idx]?.vatPercent ?? 0,
+        vat_piasters: cartTax.lines[idx]?.vatPiasters ?? 0,
       }));
 
       const movements: StockMovement[] = cart.map((item) => ({
@@ -608,8 +698,11 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           db.customer_ledger,
           db.audit_logs,
           db.outbox,
+          db.counters,
         ],
         async () => {
+          // رقم الفاتورة بيتحجز ويتحفظ في نفس الـ transaction: مفيش فجوات
+          saleRecord.invoice_no = await reserveInvoiceNumber(storeId);
           await db.sales.put(saleRecord);
           await db.sale_items.bulkPut(saleItemsRecords);
           await db.stock_movements.bulkPut(movements);
@@ -680,7 +773,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       setMobilePane('catalog');
       setFeedback({
         type: 'success',
-        text: `تم حفظ الفاتورة #${saleId.slice(0, 8).toUpperCase()} بنجاح`,
+        text: `تم حفظ الفاتورة ${saleRecord.invoice_no ?? `#${saleId.slice(0, 8).toUpperCase()}`} بنجاح`,
       });
 
       void flushOutbox(offlineSimulated);
@@ -697,6 +790,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       openShift,
       subtotalPiasters,
       discountPiasters,
+      cartTax,
       vatBreakdown.vatPiasters,
       role,
       userName,
@@ -706,8 +800,10 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       selectedCustomerId,
       storeId,
       tenderedPiasters,
+      tenderedInput,
       changePiasters,
       offlineSimulated,
+      settings.managerPinHash,
     ],
   );
 
@@ -727,9 +823,9 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
 
   const handleConfirmDiscountPin = async (e: FormEvent) => {
     e.preventDefault();
-    const ok = await verifyManagerPin(pinInput, settings.managerPinHash);
-    if (!ok) {
-      setFeedback({ type: 'error', text: 'رمز PIN للمدير غير صحيح لاعتماد الخصم' });
+    const check = await checkManagerPin(pinInput, settings.managerPinHash);
+    if (!check.ok) {
+      setFeedback({ type: 'error', text: describePinFailure(check) });
       return;
     }
     setPinModalOpen(false);
@@ -767,7 +863,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           <ShoppingBag className="w-4 h-4" />
           السلة ({cart.length})
           {totalPiasters > 0 && (
-            <span className="px-1.5 py-0.5 rounded-md bg-black/20 text-[10px]">
+            <span className="px-1.5 py-0.5 rounded-md bg-black/20 text-[0.65rem]">
               {formatMoney(totalPiasters)}
             </span>
           )}
@@ -868,7 +964,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                     لا توجد أصناف مطابقة للبحث
                   </div>
                 ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5">
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(9.5rem,1fr))] gap-2.5">
                     {paginatedCatalog.items.map((product) => {
                       const stock = visibleStockMap[product.id] ?? 0;
                       const isLow = stock <= product.min_stock;
@@ -881,15 +977,15 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                         >
                           <button
                             type="button"
-                            onClick={() => addToCart(product, 1)}
+                            onClick={() => void tryAddProduct(product, 1)}
                             className="text-right space-y-1 flex-1"
                           >
                             <div className="flex items-center justify-between gap-1">
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 truncate max-w-20">
+                              <span className="text-[0.65rem] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 truncate max-w-20">
                                 {product.category}
                               </span>
                               {product.wholesale_min_qty && (
-                                <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold shrink-0">
+                                <span className="text-[0.6rem] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold shrink-0">
                                   جملة {product.wholesale_min_qty}+
                                 </span>
                               )}
@@ -903,12 +999,12 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                             <div className="flex items-center justify-between gap-1">
                               <span className="font-extrabold text-xs text-emerald-700">
                                 {formatMoney(product.price_piasters)}{' '}
-                                <span className="text-[10px] font-normal">
+                                <span className="text-[0.65rem] font-normal">
                                   {settings.currencyLabel}
                                 </span>
                               </span>
                               <span
-                                className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                                className={`text-[0.65rem] font-bold px-1.5 py-0.5 rounded ${
                                   stock <= 0
                                     ? 'bg-rose-100 text-rose-700'
                                     : isLow
@@ -924,16 +1020,14 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  addToCart(
+                                  void tryAddProduct(
                                     product,
                                     product.pack_size!,
-                                    product.pack_price_piasters
-                                      ? Math.round(product.pack_price_piasters / product.pack_size!)
-                                      : undefined,
+                                    getPackUnitPrice(product),
                                     product.pack_name ?? 'كرتونة',
                                   )
                                 }
-                                className="w-full py-1 px-2 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[10px] font-bold flex items-center justify-center gap-1"
+                                className="w-full py-1 px-2 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[0.65rem] font-bold flex items-center justify-center gap-1"
                               >
                                 <Layers className="w-3 h-3 shrink-0" />
                                 <span className="truncate">
@@ -985,7 +1079,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <button
                     type="button"
                     onClick={() => setHeldModalOpen(true)}
-                    className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 text-[11px] font-bold flex items-center gap-1"
+                    className="px-2.5 py-1 rounded-lg bg-amber-100 text-amber-800 text-[0.7rem] font-bold flex items-center gap-1"
                   >
                     <PlayCircle className="w-3.5 h-3.5" />
                     معلقة ({heldCarts.length})
@@ -998,7 +1092,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                       type="button"
                       onClick={() => void handleHoldCurrentCart()}
                       title="تعليق الفاتورة (F4)"
-                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-bold flex items-center gap-1"
+                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[0.7rem] font-bold flex items-center gap-1"
                     >
                       <PauseCircle className="w-3.5 h-3.5" />
                       تعليق
@@ -1006,7 +1100,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                     <button
                       type="button"
                       onClick={() => setCart([])}
-                      className="text-[11px] text-rose-600 font-bold hover:underline px-1"
+                      className="text-[0.7rem] text-rose-600 font-bold hover:underline px-1"
                     >
                       تفريغ
                     </button>
@@ -1046,12 +1140,12 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                     <div className="flex items-center gap-1.5">
                       <p className="font-bold text-xs text-slate-800 truncate">{product.name}</p>
                       {isWholesaleApplied && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[9px] font-extrabold shrink-0">
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[0.6rem] font-extrabold shrink-0">
                           جملة
                         </span>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-400">
+                    <p className="text-[0.7rem] text-slate-400">
                       {formatMoney(product.price_piasters)} × {qty}
                     </p>
                   </div>
@@ -1106,11 +1200,11 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               />
             </div>
 
-            <div className="grid grid-cols-4 gap-1.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 2xl:grid-cols-4 gap-1.5">
               <button
                 type="button"
                 onClick={() => setPaymentMethod('cash')}
-                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                className={`py-2 px-1.5 rounded-xl border text-[0.7rem] font-bold flex items-center justify-center gap-1 transition ${
                   paymentMethod === 'cash'
                     ? 'bg-emerald-600 text-white border-emerald-600'
                     : 'bg-white text-slate-700 border-slate-300'
@@ -1122,7 +1216,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               <button
                 type="button"
                 onClick={() => setPaymentMethod('card')}
-                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                className={`py-2 px-1.5 rounded-xl border text-[0.7rem] font-bold flex items-center justify-center gap-1 transition ${
                   paymentMethod === 'card'
                     ? 'bg-indigo-600 text-white border-indigo-600'
                     : 'bg-white text-slate-700 border-slate-300'
@@ -1134,7 +1228,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               <button
                 type="button"
                 onClick={() => setPaymentMethod('credit')}
-                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                className={`py-2 px-1.5 rounded-xl border text-[0.7rem] font-bold flex items-center justify-center gap-1 transition ${
                   paymentMethod === 'credit'
                     ? 'bg-amber-600 text-white border-amber-600'
                     : 'bg-white text-slate-700 border-slate-300'
@@ -1146,7 +1240,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               <button
                 type="button"
                 onClick={() => setPaymentMethod('split')}
-                className={`py-2 px-1.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 transition ${
+                className={`py-2 px-1.5 rounded-xl border text-[0.7rem] font-bold flex items-center justify-center gap-1 transition ${
                   paymentMethod === 'split'
                     ? 'bg-slate-800 text-white border-slate-800'
                     : 'bg-white text-slate-700 border-slate-300'
@@ -1174,7 +1268,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                       key={note}
                       type="button"
                       onClick={() => setTenderedInput(String(note))}
-                      className="px-2 py-1.5 rounded-lg bg-slate-100 hover:bg-emerald-50 border border-slate-200 font-bold text-[11px] shrink-0"
+                      className="px-2 py-1.5 rounded-lg bg-slate-100 hover:bg-emerald-50 border border-slate-200 font-bold text-[0.7rem] shrink-0"
                     >
                       {note}
                     </button>
@@ -1194,7 +1288,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
             {paymentMethod === 'split' && (
               <div className="p-2 rounded-xl bg-white border border-slate-200 grid grid-cols-3 gap-1.5 text-xs">
                 <div>
-                  <label className="text-[10px] font-bold text-slate-500 block">نقدي</label>
+                  <label className="text-[0.65rem] font-bold text-slate-500 block">نقدي</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1205,7 +1299,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   />
                 </div>
                 <div>
-                  <label className="text-[10px] font-bold text-slate-500 block">بطاقة</label>
+                  <label className="text-[0.65rem] font-bold text-slate-500 block">بطاقة</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1216,7 +1310,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   />
                 </div>
                 <div>
-                  <label className="text-[10px] font-bold text-slate-500 block">آجل</label>
+                  <label className="text-[0.65rem] font-bold text-slate-500 block">آجل</label>
                   <input
                     type="number"
                     step="0.01"
@@ -1247,15 +1341,16 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
 
             <div className="px-3.5 py-2.5 rounded-xl bg-slate-900 text-white flex items-center justify-between">
               <div>
-                <p className="text-[11px] text-slate-400">الصافي المطلوب</p>
+                <p className="text-[0.7rem] text-slate-400">الصافي المطلوب</p>
                 {discountPiasters > 0 && (
-                  <p className="text-[10px] text-amber-300">
+                  <p className="text-[0.65rem] text-amber-300">
                     خصم: {formatMoney(discountPiasters)} {settings.currencyLabel}
                   </p>
                 )}
                 {vatBreakdown.vatPiasters > 0 && (
-                  <p className="text-[10px] text-slate-300">
-                    ضريبة ({settings.vatPercent}%): {formatMoney(vatBreakdown.vatPiasters)}
+                  <p className="text-[0.65rem] text-slate-300">
+                    ضريبة ({cartTax.byRate.map((r) => `${r.percent}%`).join(' + ')}):{' '}
+                    {formatMoney(vatBreakdown.vatPiasters)}
                   </p>
                 )}
               </div>
@@ -1295,7 +1390,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
 
       {heldModalOpen && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4 z-50 print:hidden">
-          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-3">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-xl space-y-3">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-extrabold text-slate-800 text-sm">الفواتير المعلقة</h3>
               <button
@@ -1311,7 +1406,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 <div key={h.id} className="py-2.5 flex items-center justify-between gap-2">
                   <div>
                     <p className="font-bold text-slate-800">{h.label}</p>
-                    <p className="text-[11px] text-slate-400">
+                    <p className="text-[0.7rem] text-slate-400">
                       {new Date(h.created_at).toLocaleTimeString('ar-EG')}
                     </p>
                   </div>
@@ -1331,7 +1426,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
 
       {pinModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50 print:hidden">
-          <div className="bg-white rounded-2xl max-w-xs w-full p-5 shadow-2xl space-y-4">
+          <div className="bg-white rounded-2xl max-w-xs w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-extrabold text-slate-800 text-sm flex items-center gap-1.5">
                 <KeyRound className="w-4 h-4 text-amber-600" />

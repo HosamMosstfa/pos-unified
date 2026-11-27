@@ -1,4 +1,4 @@
-import { useState, useCallback, type ReactNode } from 'react';
+import { useState, useCallback, useEffect, type ReactNode } from 'react';
 import { db } from '../../infrastructure/db/dexie';
 import type { StoreSettings } from '../../core/types';
 import {
@@ -21,6 +21,11 @@ function loadInitialSettings(): StoreSettings {
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
   const [settings, setSettings] = useState<StoreSettings>(loadInitialSettings);
+
+  // وضع اللمس الكبير يتطبق على كل الصفحات (مش صفحة الكاشير بس)
+  useEffect(() => {
+    document.documentElement.classList.toggle('touch-large', Boolean(settings.touchLargeMode));
+  }, [settings.touchLargeMode]);
 
   const updateSettings = useCallback((patch: Partial<StoreSettings>) => {
     setSettings((prev) => {

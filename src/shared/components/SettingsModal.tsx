@@ -15,7 +15,14 @@ import {
   KeyRound,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
-import { hashPin, verifyManagerPin, recordAuditLog } from '../../core/security';
+import {
+  hashPin,
+  checkManagerPin,
+  describePinFailure,
+  isPinConfigured,
+  validateNewPin,
+  recordAuditLog,
+} from '../../core/security';
 import type { AuditLog } from '../../core/types';
 import { useAuth } from '../../features/auth/auth-context';
 import { useSettings } from '../../features/settings/settings-context';
@@ -58,14 +65,17 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
       setPinStatus({ ok: false, text: 'تغيير رمز PIN متاح للمدير أو صاحب المحل فقط' });
       return;
     }
-    if (newPin.trim().length < 4) {
-      setPinStatus({ ok: false, text: 'يجب أن يتكون الرمز الجديد من 4 أرقام على الأقل' });
+    const weak = validateNewPin(newPin);
+    if (weak) {
+      setPinStatus({ ok: false, text: weak });
       return;
     }
-    const valid = await verifyManagerPin(currentPin, settings.managerPinHash);
-    if (!valid) {
-      setPinStatus({ ok: false, text: 'رمز PIN الحالي غير صحيح' });
-      return;
+    if (isPinConfigured(settings.managerPinHash)) {
+      const check = await checkManagerPin(currentPin, settings.managerPinHash);
+      if (!check.ok) {
+        setPinStatus({ ok: false, text: describePinFailure(check) });
+        return;
+      }
     }
     const nextHash = await hashPin(newPin.trim());
     updateSettings({ managerPinHash: nextHash });
@@ -100,7 +110,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
 
   return (
     <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
-      <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden">
+      <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 max-h-[92dvh] overflow-y-auto custom-scrollbar">
         <div className="p-4 border-b border-slate-100 flex items-center justify-between">
           <h3 className="font-extrabold text-slate-800 flex items-center gap-2">
             <Settings className="w-5 h-5 text-emerald-600" />
@@ -223,7 +233,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
-                    <label className="text-[11px] font-bold text-slate-600 block mb-1">
+                    <label className="text-[0.7rem] font-bold text-slate-600 block mb-1">
                       الرقم الضريبي للمنشأة
                     </label>
                     <input
@@ -235,7 +245,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] font-bold text-slate-600 block mb-1">
+                    <label className="text-[0.7rem] font-bold text-slate-600 block mb-1">
                       نسبة الضريبة % (0 للإعفاء)
                     </label>
                     <input
@@ -251,7 +261,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                     />
                   </div>
                   <div>
-                    <label className="text-[11px] font-bold text-slate-600 block mb-1">
+                    <label className="text-[0.7rem] font-bold text-slate-600 block mb-1">
                       طريقة احتساب الضريبة
                     </label>
                     <select
@@ -299,7 +309,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <p className="font-bold text-slate-800 text-xs">
                     تطبيق سعر الجملة تلقائياً عند بلوغ الحد الأدنى للكمية
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[0.7rem] text-slate-500">
                     يحوّل سعر القطعة لسعر الجملة فور زيادة الكمية في السلة دون تدخل الكاشير
                   </p>
                 </div>
@@ -316,7 +326,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <p className="font-bold text-slate-800 text-xs">
                     الجرد الأعمى عند إغلاق الوردية (Blind Shift Close)
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[0.7rem] text-slate-500">
                     يُخفي الرصيد المتوقع في الدرج عن الكاشير حتى يُدخل الجرد الفعلي ويغلق الوردية
                   </p>
                 </div>
@@ -333,7 +343,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <p className="font-bold text-slate-800 text-xs">
                     إلزام فتح وردية قبل إصدار الفواتير
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[0.7rem] text-slate-500">
                     يمنع البيع بدون وردية لضمان ربط كل فاتورة بجرد الدرج
                   </p>
                 </div>
@@ -348,7 +358,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
               <label className="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200 cursor-pointer">
                 <div>
                   <p className="font-bold text-slate-800 text-xs">صوت صافرة الباركود (Beep)</p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[0.7rem] text-slate-500">
                     إصدار نغمة تأكيد سريعة عند إضافة أي صنف
                   </p>
                 </div>
@@ -365,7 +375,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <p className="font-bold text-slate-800 text-xs">
                     إظهار شبكة الأصناف السريعة بالكاشير
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[0.7rem] text-slate-500">
                     مفيد للأصناف التي ليس لها باركود (خبز، خضار، إلخ)
                   </p>
                 </div>
@@ -382,7 +392,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <p className="font-bold text-slate-800 text-xs">
                     تكبير الخط والأزرار لشاشات اللمس
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[0.7rem] text-slate-500">
                     تحسين الرؤية وسهولة الضغط على التابلت
                   </p>
                 </div>
@@ -399,7 +409,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <p className="font-bold text-slate-800 text-xs">
                     بادئة باركود الميزان الإلكتروني (EAN-13)
                   </p>
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[0.7rem] text-slate-500">
                     يقرأ 5 أرقام كود الصنف + 5 أرقام الوزن بالجرام تلقائياً
                   </p>
                 </div>
@@ -417,7 +427,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <Keyboard className="w-4 h-4" />
                   اختصارات لوحة المفاتيح السريعة
                 </p>
-                <div className="grid grid-cols-2 gap-1.5 text-[11px] text-slate-300">
+                <div className="grid grid-cols-2 gap-1.5 text-[0.7rem] text-slate-300">
                   <span>• Ctrl + K : البحث الشامل السريع</span>
                   <span>• F1 : شاشة الكاشير</span>
                   <span>• F2 : حفظ نقدي فوري بالفاتورة</span>
@@ -443,8 +453,13 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                   <input
                     type="password"
                     inputMode="numeric"
-                    required
-                    placeholder="PIN الحالي (الافتراضي 1234)"
+                    required={isPinConfigured(settings.managerPinHash)}
+                    disabled={!isPinConfigured(settings.managerPinHash)}
+                    placeholder={
+                      isPinConfigured(settings.managerPinHash)
+                        ? 'PIN الحالي'
+                        : 'لسه مفيش PIN: اكتب الجديد بس'
+                    }
                     value={currentPin}
                     onChange={(e) => setCurrentPin(e.target.value)}
                     className="p-2.5 rounded-xl border border-slate-300 bg-white font-mono"
@@ -484,11 +499,11 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                       <div key={log.id} className="p-2.5 flex items-center justify-between gap-2">
                         <div>
                           <span className="font-bold text-slate-800">{log.details}</span>
-                          <span className="block text-[10px] text-slate-400">
+                          <span className="block text-[0.65rem] text-slate-400">
                             بواسطة: {log.actor_name} ({log.actor_role})
                           </span>
                         </div>
-                        <span className="text-[10px] text-slate-400 shrink-0">
+                        <span className="text-[0.65rem] text-slate-400 shrink-0">
                           {new Date(log.created_at).toLocaleString('ar-EG')}
                         </span>
                       </div>
@@ -505,7 +520,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                 <p className="font-bold text-slate-800 text-xs">
                   تصدير نسخة احتياطية كاملة (جميع الـ 15 جدولاً بصيغة JSON)
                 </p>
-                <p className="text-[11px] text-slate-500">
+                <p className="text-[0.7rem] text-slate-500">
                   يشمل الأصناف، المبيعات، المرتجعات، الموردين، المشتريات، العملاء، الديون، الورديات،
                   وسجل الرقابة.
                 </p>

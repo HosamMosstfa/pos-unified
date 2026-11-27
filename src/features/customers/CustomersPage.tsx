@@ -250,7 +250,7 @@ export function CustomersPage({ preselectedCustomerId }: CustomersPageProps) {
                 >
                   <div>
                     <p className="font-bold text-xs text-slate-800">{c.name}</p>
-                    <p className="text-[11px] text-slate-400">{c.phone || 'بدون هاتف'}</p>
+                    <p className="text-[0.7rem] text-slate-400">{c.phone || 'بدون هاتف'}</p>
                   </div>
                   <span
                     className={`text-xs font-extrabold ${
@@ -291,7 +291,7 @@ export function CustomersPage({ preselectedCustomerId }: CustomersPageProps) {
                 </div>
 
                 <div className="bg-slate-900 text-white px-4 py-3 rounded-xl">
-                  <span className="text-[11px] text-slate-300 block">المديونية الحالية</span>
+                  <span className="text-[0.7rem] text-slate-300 block">المديونية الحالية</span>
                   <span className="text-xl font-extrabold text-amber-400">
                     {formatMoney(Math.max(0, activeDebt))} {settings.currencyLabel}
                   </span>
@@ -349,7 +349,7 @@ export function CustomersPage({ preselectedCustomerId }: CustomersPageProps) {
                 </div>
 
                 <div className="overflow-x-auto">
-                  <table className="w-full text-xs text-right">
+                  <table className="w-full min-w-160 text-xs md:text-sm text-right">
                     <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                       <tr>
                         <th className="p-3">التاريخ</th>
@@ -406,7 +406,7 @@ export function CustomersPage({ preselectedCustomerId }: CustomersPageProps) {
 
       {addModalOpen && (
         <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-xl space-y-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-extrabold text-slate-800">إضافة عميل جديد</h3>
               <button

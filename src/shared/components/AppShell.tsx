@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { flushOutbox, pullDeltaFromSupabase } from '../../infrastructure/sync/outboxService';
-import { verifyManagerPin, recordAuditLog } from '../../core/security';
+import { checkManagerPin, describePinFailure, recordAuditLog } from '../../core/security';
 import { useAuth } from '../../features/auth/auth-context';
 import { useSettings } from '../../features/settings/settings-context';
 import type { UserRole } from '../../core/types';
@@ -173,9 +173,9 @@ export function AppShell({
   const handleVerifyPinSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!pendingRole) return;
-    const valid = await verifyManagerPin(pinInput, settings.managerPinHash);
-    if (!valid) {
-      setPinError('رمز المرور (PIN) غير صحيح');
+    const check = await checkManagerPin(pinInput, settings.managerPinHash);
+    if (!check.ok) {
+      setPinError(describePinFailure(check));
       return;
     }
     const target = pendingRole;
@@ -201,12 +201,12 @@ export function AppShell({
 
   return (
     <div
-      className={`min-h-screen flex flex-col bg-slate-50 text-slate-800 ${
+      className={`h-dvh flex flex-col bg-slate-50 text-slate-800 ${
         settings.touchLargeMode ? 'text-base' : ''
       }`}
     >
       <header className="bg-white border-b border-slate-200 px-4 py-3 sticky top-0 z-20 print:hidden">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+        <div className="max-w-screen-2xl mx-auto flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-bold shadow-sm">
               <ShoppingCart className="w-5 h-5" />
@@ -226,7 +226,7 @@ export function AppShell({
               <Search className="w-4 h-4 text-slate-400" />
               بحث سريع عن عميل أو صنف أو شاشة...
             </span>
-            <kbd className="px-1.5 py-0.5 bg-white rounded border border-slate-300 text-[10px] font-mono">
+            <kbd className="px-1.5 py-0.5 bg-white rounded border border-slate-300 text-[0.65rem] font-mono">
               Ctrl+K
             </kbd>
           </button>
@@ -317,7 +317,7 @@ export function AppShell({
       </header>
 
       <nav className="bg-white border-b border-slate-200 px-4 py-2 overflow-x-auto print:hidden">
-        <div className="max-w-7xl mx-auto flex items-center justify-between gap-2">
+        <div className="max-w-screen-2xl mx-auto flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             {navItems
               .filter((item) => !item.hidden)
@@ -338,7 +338,7 @@ export function AppShell({
                     <span>{item.label}</span>
                     {item.shortcut && (
                       <span
-                        className={`text-[10px] px-1.5 py-0.5 rounded font-mono hidden sm:inline ${
+                        className={`text-[0.65rem] px-1.5 py-0.5 rounded font-mono hidden sm:inline ${
                           active ? 'bg-emerald-700 text-emerald-100' : 'bg-slate-200 text-slate-500'
                         }`}
                       >
@@ -361,12 +361,20 @@ export function AppShell({
         </div>
       </nav>
 
-      <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6">{children}</main>
+      <main
+        className={
+          activeTab === 'pos'
+            ? 'flex-1 w-full p-2 sm:p-3'
+            : 'flex-1 max-w-screen-2xl w-full mx-auto p-3 sm:p-5 2xl:p-6'
+        }
+      >
+        {children}
+      </main>
 
       {/* نافذة التحقق من PIN عند التبديل لدور المدير أو المالك */}
       {pendingRole && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-xs w-full p-5 shadow-2xl space-y-4">
+          <div className="bg-white rounded-2xl max-w-xs w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-extrabold text-slate-800 text-sm flex items-center gap-1.5">
                 <KeyRound className="w-4 h-4 text-emerald-600" />
@@ -384,8 +392,7 @@ export function AppShell({
             <form onSubmit={handleVerifyPinSubmit} className="space-y-3">
               <p className="text-xs text-slate-500">
                 أدخل رمز PIN للانتقال إلى وضع{' '}
-                <strong>{pendingRole === 'owner' ? 'صاحب المحل' : 'المدير'}</strong> (الافتراضي:
-                1234).
+                <strong>{pendingRole === 'owner' ? 'صاحب المحل' : 'المدير'}</strong> .
               </p>
               <input
                 type="password"
@@ -411,7 +418,7 @@ export function AppShell({
 
       {loginModalOpen && (
         <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-xl space-y-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-bold text-slate-800">تسجيل الدخول السحابي (Supabase)</h3>
               <button

@@ -712,7 +712,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                     >
                       <div className="min-w-0">
                         <p className="font-bold text-xs text-slate-800 truncate">{sup.name}</p>
-                        <p className="text-[11px] text-slate-400 truncate">
+                        <p className="text-[0.7rem] text-slate-400 truncate">
                           {sup.company_name || sup.phone || 'مورد معتمد'}
                         </p>
                       </div>
@@ -724,7 +724,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                         >
                           {formatMoney(Math.max(0, balance))} {settings.currencyLabel}
                         </span>
-                        <span className="block text-[10px] text-slate-400">
+                        <span className="block text-[0.65rem] text-slate-400">
                           {balance > 0 ? 'مستحق له' : 'خالص'}
                         </span>
                       </div>
@@ -776,7 +776,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
 
                   <div className="flex items-center gap-3">
                     <div className="bg-slate-900 text-white px-4 py-3 rounded-xl text-left">
-                      <span className="text-[11px] text-slate-300 block">
+                      <span className="text-[0.7rem] text-slate-300 block">
                         الرصيد المستحق للمورد
                       </span>
                       <span
@@ -872,7 +872,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                   </div>
 
                   <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-right">
+                    <table className="w-full min-w-160 text-xs md:text-sm text-right">
                       <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                         <tr>
                           <th className="p-3">التاريخ</th>
@@ -964,7 +964,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
                 >
                   <div>
                     <p className="font-bold text-xs text-slate-800">{product.name}</p>
-                    <p className="text-[11px] text-slate-400">باركود: {product.barcode}</p>
+                    <p className="text-[0.7rem] text-slate-400">باركود: {product.barcode}</p>
                   </div>
                   <span className="text-xs font-bold text-emerald-700 bg-emerald-50 px-2.5 py-1 rounded-lg">
                     تكلفة: {formatMoney(product.cost_piasters)} {settings.currencyLabel}
@@ -1018,7 +1018,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
             </div>
 
             <div className="border border-slate-200 rounded-xl overflow-x-auto">
-              <table className="w-full text-xs text-right">
+              <table className="w-full min-w-160 text-xs md:text-sm text-right">
                 <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                   <tr>
                     <th className="p-2.5">الصنف</th>
@@ -1197,7 +1197,7 @@ export function SuppliersPurchasesPage({ offlineSimulated }: SuppliersPurchasesP
 
       {addSupplierModalOpen && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-2xl border border-slate-200 space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-extrabold text-slate-800 flex items-center gap-2">
                 <UserPlus className="w-5 h-5 text-emerald-600" />

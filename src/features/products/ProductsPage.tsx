@@ -47,6 +47,7 @@ export function ProductsPage() {
   const [packSizeInput, setPackSizeInput] = useState('');
   const [packPriceInput, setPackPriceInput] = useState('');
   const [expiryDate, setExpiryDate] = useState('');
+  const [vatInput, setVatInput] = useState('');
 
   const [modalError, setModalError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -114,6 +115,7 @@ export function ProductsPage() {
     setPackSizeInput('');
     setPackPriceInput('');
     setExpiryDate('');
+    setVatInput('');
     setModalOpen(true);
   };
 
@@ -138,6 +140,11 @@ export function ProductsPage() {
       product.pack_price_piasters ? (product.pack_price_piasters / 100).toFixed(2) : '',
     );
     setExpiryDate(product.nearest_expiry_date ?? product.expiry_date ?? '');
+    setVatInput(
+      product.vat_percent === null || product.vat_percent === undefined
+        ? ''
+        : String(product.vat_percent),
+    );
     setModalOpen(true);
   };
 
@@ -184,6 +191,11 @@ export function ProductsPage() {
     const packSize = parseInt(packSizeInput || '0', 10);
     const packPricePiasters = toPiasters(packPriceInput || 0);
     const cleanExpiry = expiryDate.trim() || undefined;
+    const parsedVat = vatInput.trim() === '' ? null : Number(vatInput);
+    if (parsedVat !== null && (!Number.isFinite(parsedVat) || parsedVat < 0 || parsedVat > 100)) {
+      setModalError('نسبة الضريبة لازم تكون بين 0 و100 (اتركها فاضية لو تتبع النسبة العامة)');
+      return;
+    }
 
     const extraFields: Partial<Product> = {
       wholesale_min_qty: wholesaleMinQty > 1 ? wholesaleMinQty : undefined,
@@ -195,6 +207,7 @@ export function ProductsPage() {
       pack_price_piasters: packSize > 1 && packPricePiasters > 0 ? packPricePiasters : undefined,
       expiry_date: cleanExpiry,
       nearest_expiry_date: cleanExpiry,
+      vat_percent: parsedVat,
     };
 
     if (editingProduct) {
@@ -328,7 +341,7 @@ export function ProductsPage() {
 
       <div className="flex-1 min-h-0 flex flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="flex-1 min-h-0 overflow-auto custom-scrollbar">
-          <table className="w-full text-xs text-right border-collapse">
+          <table className="w-full min-w-160 text-xs md:text-sm text-right border-collapse">
             <thead className="sticky top-0 z-10 bg-slate-50 text-slate-600 border-b border-slate-200 shadow-sm">
               <tr>
                 <th className="p-3 whitespace-nowrap">الصنف والوحدات</th>
@@ -366,7 +379,7 @@ export function ProductsPage() {
                       <td className="p-3 min-w-44">
                         <p className="font-bold text-slate-800">{p.name}</p>
                         {p.pack_name && p.pack_size && (
-                          <span className="inline-flex items-center gap-1 mt-0.5 text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">
+                          <span className="inline-flex items-center gap-1 mt-0.5 text-[0.65rem] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">
                             <Layers className="w-3 h-3" />
                             {p.pack_name} = {p.pack_size} قطعة
                           </span>
@@ -380,7 +393,7 @@ export function ProductsPage() {
                       <td className="p-3 font-mono text-slate-600 whitespace-nowrap">
                         <div>{p.barcode}</div>
                         {p.pack_barcode && (
-                          <div className="text-[10px] text-indigo-600">
+                          <div className="text-[0.65rem] text-indigo-600">
                             كرتونة: {p.pack_barcode}
                           </div>
                         )}
@@ -393,7 +406,7 @@ export function ProductsPage() {
                           {formatMoney(p.price_piasters)} {settings.currencyLabel}
                         </div>
                         {p.wholesale_price_piasters && p.wholesale_min_qty && (
-                          <div className="text-[10px] font-bold text-amber-700">
+                          <div className="text-[0.65rem] font-bold text-amber-700">
                             جملة ({p.wholesale_min_qty}+): {formatMoney(p.wholesale_price_piasters)}
                           </div>
                         )}
@@ -531,6 +544,21 @@ export function ProductsPage() {
                     type="date"
                     value={expiryDate}
                     onChange={(e) => setExpiryDate(e.target.value)}
+                    className="w-full p-2.5 rounded-xl border border-slate-300"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-600 mb-1">
+                    ضريبة الصنف % (فاضي = العامة، 0 = معفي)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.01"
+                    value={vatInput}
+                    onChange={(e) => setVatInput(e.target.value)}
+                    placeholder="مثال: 14"
                     className="w-full p-2.5 rounded-xl border border-slate-300"
                   />
                 </div>

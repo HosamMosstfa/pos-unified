@@ -663,7 +663,7 @@ export function ReturnsExchangePage({
                         {formatMoney(s.total_piasters)} {settings.currencyLabel}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between mt-1 text-[11px] text-slate-500">
+                    <div className="flex items-center justify-between mt-1 text-[0.7rem] text-slate-500">
                       <span>{new Date(s.client_created_at).toLocaleString('ar-EG')}</span>
                       <span
                         className={`px-1.5 py-0.5 rounded font-semibold ${
@@ -682,7 +682,7 @@ export function ReturnsExchangePage({
                       </span>
                     </div>
                     {custName && (
-                      <p className="text-[11px] font-semibold text-slate-600 mt-1">
+                      <p className="text-[0.7rem] font-semibold text-slate-600 mt-1">
                         العميل: {custName}
                       </p>
                     )}
@@ -755,7 +755,7 @@ export function ReturnsExchangePage({
               )}
 
               <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-xs text-right">
+                <table className="w-full min-w-160 text-xs md:text-sm text-right">
                   <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
                     <tr>
                       <th className="p-3">الصنف</th>
@@ -808,7 +808,7 @@ export function ReturnsExchangePage({
                                 [line.product_id]: e.target.value as 'resellable' | 'damaged',
                               }))
                             }
-                            className={`p-1.5 rounded-lg border text-[11px] font-bold ${
+                            className={`p-1.5 rounded-lg border text-[0.7rem] font-bold ${
                               line.condition === 'damaged'
                                 ? 'border-rose-300 bg-rose-50 text-rose-700'
                                 : 'border-emerald-300 bg-emerald-50 text-emerald-700'
@@ -1064,7 +1064,7 @@ export function ReturnsExchangePage({
           سجل حركات المرتجعات والاستبدال ({paginatedReturns.totalItems})
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
+          <table className="w-full min-w-160 text-xs md:text-sm text-right">
             <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
               <tr>
                 <th className="p-3">التاريخ</th>

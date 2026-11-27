@@ -128,7 +128,7 @@ export function CommandPaletteModal({
         <div className="max-h-96 overflow-y-auto p-3 space-y-3 text-xs">
           {deferredQuery.length === 0 ? (
             <div className="space-y-1">
-              <p className="text-[11px] font-bold text-slate-400 px-2">التنقل السريع</p>
+              <p className="text-[0.7rem] font-bold text-slate-400 px-2">التنقل السريع</p>
               {quickScreens
                 .filter((s) => !s.hidden)
                 .map((screen) => {
@@ -164,7 +164,7 @@ export function CommandPaletteModal({
             <>
               {results.products.length > 0 && (
                 <div>
-                  <p className="text-[11px] font-bold text-slate-400 px-2 mb-1">الأصناف</p>
+                  <p className="text-[0.7rem] font-bold text-slate-400 px-2 mb-1">الأصناف</p>
                   {results.products.map((p) => (
                     <button
                       key={p.id}
@@ -186,7 +186,7 @@ export function CommandPaletteModal({
 
               {results.customers.length > 0 && (
                 <div>
-                  <p className="text-[11px] font-bold text-slate-400 px-2 mb-1">العملاء</p>
+                  <p className="text-[0.7rem] font-bold text-slate-400 px-2 mb-1">العملاء</p>
                   {results.customers.map((c) => (
                     <button
                       key={c.id}
@@ -206,7 +206,7 @@ export function CommandPaletteModal({
 
               {results.sales.length > 0 && (
                 <div>
-                  <p className="text-[11px] font-bold text-slate-400 px-2 mb-1">
+                  <p className="text-[0.7rem] font-bold text-slate-400 px-2 mb-1">
                     الفواتير (اضغط لفتح المرتجع)
                   </p>
                   {results.sales.map((s) => (

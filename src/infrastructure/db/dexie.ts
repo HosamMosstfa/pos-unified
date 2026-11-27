@@ -37,6 +37,7 @@ export class UnifiedPosDB extends Dexie {
   audit_logs!: Table<AuditLog, string>;
   held_carts!: Table<HeldCart, string>;
   outbox!: Table<OutboxItem, string>;
+  counters!: Table<{ id: string; value: number }, string>;
 
   constructor() {
     super('UnifiedPosOfflineDB');
@@ -100,6 +101,10 @@ export class UnifiedPosDB extends Dexie {
     this.version(8).stores({
       products:
         'id, store_id, barcode, pack_barcode, name, category, nearest_expiry_date, [store_id+name], [store_id+category+name], [store_id+updated_at]',
+    });
+
+    this.version(9).stores({
+      counters: 'id',
     });
   }
 }

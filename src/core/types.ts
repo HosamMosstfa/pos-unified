@@ -19,6 +19,8 @@ export interface Product {
   nearest_expiry_date?: string;
   min_stock: number;
   is_active: boolean;
+  /** نسبة ضريبة الصنف. فاضي = النسبة العامة من الإعدادات، 0 = معفي. */
+  vat_percent?: number | null;
   updated_at: string;
 }
 
@@ -34,6 +36,8 @@ export interface Sale {
   store_id: string;
   shift_id: string | null;
   customer_id: string | null;
+  /** رقم الفاتورة المتسلسل: كود الجهاز + رقم بدون فجوات */
+  invoice_no?: string;
   payment_method: 'cash' | 'card' | 'credit' | 'split';
   subtotal_piasters: number;
   discount_piasters: number;
@@ -52,6 +56,8 @@ export interface SaleItem {
   qty: number;
   price_piasters: number;
   cost_piasters: number;
+  vat_percent?: number;
+  vat_piasters?: number;
 }
 
 export interface SaleReturnItem {

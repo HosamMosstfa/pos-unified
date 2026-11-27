@@ -156,7 +156,7 @@ export function InventoryPage() {
       {/* جدول أرصدة المخزون مع Pagination */}
       <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
+          <table className="w-full min-w-160 text-xs md:text-sm text-right">
             <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
               <tr>
                 <th className="p-3">الصنف</th>
@@ -232,7 +232,7 @@ export function InventoryPage() {
           سجل حركات المخزون التفصيلي ({paginatedMovements.totalItems})
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-xs text-right">
+          <table className="w-full min-w-160 text-xs md:text-sm text-right">
             <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
               <tr>
                 <th className="p-3">التاريخ</th>
@@ -294,7 +294,7 @@ export function InventoryPage() {
 
       {adjustProduct && (
         <div className="fixed inset-0 bg-slate-900/50 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-xl space-y-4">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-extrabold text-slate-800 text-sm">
                 تسوية مخزون: {adjustProduct.name}

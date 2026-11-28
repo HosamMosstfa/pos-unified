@@ -219,6 +219,8 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     [storeId],
   );
 
+  const shiftRequired = settings.requireShiftBeforeSale || role === 'cashier';
+
   const resolveLinePricing = useCallback(
     (
       baseProduct: Product,
@@ -515,7 +517,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     async (shouldPrint: boolean, managerApproved = false) => {
       if (cart.length === 0) return;
 
-      if (settings.requireShiftBeforeSale && !openShift) {
+      if (shiftRequired && !openShift) {
         setFeedback({
           type: 'error',
           text: 'يجب فتح وردية كاشير أولاً من تبويب (الورديات والتقارير) قبل البيع',
@@ -696,70 +698,95 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         }
       }
 
-      await db.transaction(
-        'rw',
-        [
-          db.sales,
-          db.sale_items,
-          db.stock_movements,
-          db.payments,
-          db.customer_ledger,
-          db.audit_logs,
-          db.outbox,
-          db.counters,
-        ],
-        async () => {
-          saleRecord.invoice_no = await reserveInvoiceNumber(storeId);
-          await db.sales.put(saleRecord);
-          await db.sale_items.bulkPut(saleItemsRecords);
-          await db.stock_movements.bulkPut(movements);
-          await db.payments.bulkPut(paymentRecords);
+      try {
+        await db.transaction(
+          'rw',
+          [
+            db.shifts,
+            db.sales,
+            db.sale_items,
+            db.stock_movements,
+            db.payments,
+            db.customer_ledger,
+            db.audit_logs,
+            db.outbox,
+            db.counters,
+          ],
+          async () => {
+            const currentOpenShift = await db.shifts
+              .where({ store_id: storeId, status: 'open' })
+              .first();
 
-          await enqueueOutbox(
-            'sales',
-            saleRecord.id,
-            saleRecord as unknown as Record<string, unknown>,
-          );
-          for (const si of saleItemsRecords) {
-            await enqueueOutbox('sale_items', si.id, si as unknown as Record<string, unknown>);
-          }
-          for (const mv of movements) {
-            await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
-          }
-          for (const pay of paymentRecords) {
-            await enqueueOutbox('payments', pay.id, pay as unknown as Record<string, unknown>);
-          }
+            if (shiftRequired && !currentOpenShift) {
+              throw new Error('NO_OPEN_SHIFT');
+            }
 
-          if (creditRequired > 0 && selectedCustomerId) {
-            const ledgerEntry: CustomerLedgerEntry = {
-              id: crypto.randomUUID(),
-              store_id: storeId,
-              customer_id: selectedCustomerId,
-              type: 'debit',
-              amount_piasters: creditRequired,
-              note: `فاتورة مبيعات آجلة #${saleId.slice(0, 6)}`,
-              created_at: now,
-            };
-            await db.customer_ledger.put(ledgerEntry);
+            saleRecord.shift_id = currentOpenShift?.id ?? null;
+            saleRecord.invoice_no = await reserveInvoiceNumber(storeId);
+            await db.sales.put(saleRecord);
+            await db.sale_items.bulkPut(saleItemsRecords);
+            await db.stock_movements.bulkPut(movements);
+            await db.payments.bulkPut(paymentRecords);
+
             await enqueueOutbox(
-              'customer_ledger',
-              ledgerEntry.id,
-              ledgerEntry as unknown as Record<string, unknown>,
+              'sales',
+              saleRecord.id,
+              saleRecord as unknown as Record<string, unknown>,
             );
-          }
+            for (const si of saleItemsRecords) {
+              await enqueueOutbox('sale_items', si.id, si as unknown as Record<string, unknown>);
+            }
+            for (const mv of movements) {
+              await enqueueOutbox(
+                'stock_movements',
+                mv.id,
+                mv as unknown as Record<string, unknown>,
+              );
+            }
+            for (const pay of paymentRecords) {
+              await enqueueOutbox('payments', pay.id, pay as unknown as Record<string, unknown>);
+            }
 
-          if (discountPiasters > 0) {
-            await recordAuditLog({
-              storeId,
-              actorRole: role,
-              actorName: userName,
-              action: 'sale_discount',
-              entityId: saleId,
-              details: `خصم بقيمة ${formatMoney(discountPiasters)} ${settings.currencyLabel} على الفاتورة #${saleId.slice(0, 6)}`,
-            });
-          }
-        },
-      );
+            if (creditRequired > 0 && selectedCustomerId) {
+              const ledgerEntry: CustomerLedgerEntry = {
+                id: crypto.randomUUID(),
+                store_id: storeId,
+                customer_id: selectedCustomerId,
+                type: 'debit',
+                amount_piasters: creditRequired,
+                note: `فاتورة مبيعات آجلة #${saleId.slice(0, 6)}`,
+                created_at: now,
+              };
+              await db.customer_ledger.put(ledgerEntry);
+              await enqueueOutbox(
+                'customer_ledger',
+                ledgerEntry.id,
+                ledgerEntry as unknown as Record<string, unknown>,
+              );
+            }
+
+            if (discountPiasters > 0) {
+              await recordAuditLog({
+                storeId,
+                actorRole: role,
+                actorName: userName,
+                action: 'sale_discount',
+                entityId: saleId,
+                details: `خصم بقيمة ${formatMoney(discountPiasters)} ${settings.currencyLabel} على الفاتورة #${saleId.slice(0, 6)}`,
+              });
+            }
+          },
+        );
+      } catch (err) {
+        if (err instanceof Error && err.message === 'NO_OPEN_SHIFT') {
+          setFeedback({
+            type: 'error',
+            text: 'الوردية مغلقة — افتح وردية كاشير جديدة قبل حفظ الفاتورة',
+          });
+          return;
+        }
+        throw err;
+      }
 
       setLastPrintedReceipt({
         sale: saleRecord,
@@ -792,7 +819,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     },
     [
       cart,
-      settings.requireShiftBeforeSale,
+      shiftRequired,
       settings.currencyLabel,
       openShift,
       subtotalPiasters,
@@ -816,7 +843,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'F2' && cart.length > 0) {
+      if (e.key === 'F2' && cart.length > 0 && !(shiftRequired && !openShift)) {
         e.preventDefault();
         void executeCheckout(false);
       } else if (e.key === 'F4' && cart.length > 0) {
@@ -826,7 +853,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [cart.length, executeCheckout, handleHoldCurrentCart]);
+  }, [cart.length, shiftRequired, openShift, executeCheckout, handleHoldCurrentCart]);
 
   const handleConfirmDiscountPin = async (e: FormEvent) => {
     e.preventDefault();
@@ -1112,6 +1139,15 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               </div>
             </div>
 
+            {shiftRequired && !openShift && (
+              <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                <span className="leading-snug">
+                  الوردية مغلقة — افتح وردية من (الورديات والتقارير) لتفعيل الدفع.
+                </span>
+              </div>
+            )}
+
             {feedback && (
               <div
                 className={`p-2.5 rounded-xl text-xs font-bold flex items-center gap-2 ${
@@ -1366,7 +1402,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
             <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                disabled={cart.length === 0}
+                disabled={cart.length === 0 || (shiftRequired && !openShift)}
                 onClick={() => void executeCheckout(false)}
                 className={`${
                   settings.touchLargeMode ? 'py-3.5' : 'py-2.5'
@@ -1377,7 +1413,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               </button>
               <button
                 type="button"
-                disabled={cart.length === 0}
+                disabled={cart.length === 0 || (shiftRequired && !openShift)}
                 onClick={() => void executeCheckout(true)}
                 className={`${
                   settings.touchLargeMode ? 'py-3.5' : 'py-2.5'

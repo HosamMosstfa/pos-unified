@@ -13,7 +13,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   showQuickProducts: true,
   allowCashierShiftSummary: true,
   managerPinHash: '',
-  requireShiftBeforeSale: false,
+  requireShiftBeforeSale: true,
   scaleBarcodePrefix: '20',
   taxNumber: '',
   vatPercent: 0,

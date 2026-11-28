@@ -219,6 +219,8 @@ export function ReturnsExchangePage({
     [storeId],
   );
 
+  const shiftRequired = settings.requireShiftBeforeSale || role === 'cashier';
+
   if (activeSale && activeSale.id !== syncedSaleDefaultsId) {
     setSyncedSaleDefaultsId(activeSale.id);
     setRefundMethod(
@@ -325,6 +327,14 @@ export function ReturnsExchangePage({
   const handleConfirmOperation = async (shouldPrint: boolean) => {
     if (!activeSale) return;
 
+    if (shiftRequired && !openShift) {
+      setFeedback({
+        type: 'error',
+        text: 'لا يمكن إتمام المرتجع أو الاستبدال بدون فتح وردية نشطة أولاً',
+      });
+      return;
+    }
+
     const selectedLines = activeSaleLines.filter((l) => l.selectedQty > 0);
     if (selectedLines.length === 0) {
       setFeedback({ type: 'error', text: 'حدد كمية صنف واحد على الأقل لإتمام المرتجع' });
@@ -405,7 +415,6 @@ export function ReturnsExchangePage({
       created_at: now,
     };
 
-    // الأصناف السليمة فقط تعود لرصيد البيع؛ التالف لا يُضاف للمخزون القابل للبيع
     const returnMovements: StockMovement[] = selectedLines
       .filter((l) => l.condition === 'resellable')
       .map((l) => ({
@@ -458,7 +467,6 @@ export function ReturnsExchangePage({
         created_at: now,
       }));
 
-      // تسجيل حركة الدفع بالفرق الصافي فقط (netDifferencePiasters) حتى يظل جرد الدرج دقيقاً 100%
       if (netDifferencePiasters !== 0) {
         exchangePayment = {
           id: crypto.randomUUID(),
@@ -472,59 +480,62 @@ export function ReturnsExchangePage({
       }
     }
 
-    await db.transaction(
-      'rw',
-      [
-        db.sale_returns,
-        db.sales,
-        db.sale_items,
-        db.stock_movements,
-        db.payments,
-        db.customer_ledger,
-        db.audit_logs,
-        db.outbox,
-      ],
-      async () => {
-        await db.sale_returns.put(saleReturnRecord);
-        await enqueueOutbox(
-          'sale_returns',
-          saleReturnRecord.id,
-          saleReturnRecord as unknown as Record<string, unknown>,
-        );
+    try {
+      await db.transaction(
+        'rw',
+        [
+          db.shifts,
+          db.sale_returns,
+          db.sales,
+          db.sale_items,
+          db.stock_movements,
+          db.payments,
+          db.customer_ledger,
+          db.audit_logs,
+          db.outbox,
+        ],
+        async () => {
+          const currentOpenShift = await db.shifts
+            .where({ store_id: storeId, status: 'open' })
+            .first();
 
-        if (returnMovements.length > 0) {
-          await db.stock_movements.bulkPut(returnMovements);
-          for (const mv of returnMovements) {
-            await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
+          if (shiftRequired && !currentOpenShift) {
+            throw new Error('NO_OPEN_SHIFT');
           }
-        }
 
-        if (activeSale.customer_id) {
-          if (operationMode === 'return' && refundMethod === 'credit_note') {
-            const creditEntry: CustomerLedgerEntry = {
-              id: crypto.randomUUID(),
-              store_id: storeId,
-              customer_id: activeSale.customer_id,
-              type: 'credit',
-              amount_piasters: returnTotalPiasters,
-              note: `مرتجع من فاتورة #${activeSale.id.slice(0, 6)}`,
-              created_at: now,
-            };
-            await db.customer_ledger.put(creditEntry);
-            await enqueueOutbox(
-              'customer_ledger',
-              creditEntry.id,
-              creditEntry as unknown as Record<string, unknown>,
-            );
-          } else if (operationMode === 'exchange') {
-            if (activeSale.payment_method === 'credit') {
+          const activeShiftId = currentOpenShift?.id ?? null;
+          saleReturnRecord.shift_id = activeShiftId;
+          if (newExchangeSale) {
+            newExchangeSale.shift_id = activeShiftId;
+          }
+
+          await db.sale_returns.put(saleReturnRecord);
+          await enqueueOutbox(
+            'sale_returns',
+            saleReturnRecord.id,
+            saleReturnRecord as unknown as Record<string, unknown>,
+          );
+
+          if (returnMovements.length > 0) {
+            await db.stock_movements.bulkPut(returnMovements);
+            for (const mv of returnMovements) {
+              await enqueueOutbox(
+                'stock_movements',
+                mv.id,
+                mv as unknown as Record<string, unknown>,
+              );
+            }
+          }
+
+          if (activeSale.customer_id) {
+            if (operationMode === 'return' && refundMethod === 'credit_note') {
               const creditEntry: CustomerLedgerEntry = {
                 id: crypto.randomUUID(),
                 store_id: storeId,
                 customer_id: activeSale.customer_id,
                 type: 'credit',
                 amount_piasters: returnTotalPiasters,
-                note: `مرتجع استبدال من فاتورة #${activeSale.id.slice(0, 6)}`,
+                note: `مرتجع من فاتورة #${activeSale.id.slice(0, 6)}`,
                 created_at: now,
               };
               await db.customer_ledger.put(creditEntry);
@@ -533,63 +544,94 @@ export function ReturnsExchangePage({
                 creditEntry.id,
                 creditEntry as unknown as Record<string, unknown>,
               );
+            } else if (operationMode === 'exchange') {
+              if (activeSale.payment_method === 'credit') {
+                const creditEntry: CustomerLedgerEntry = {
+                  id: crypto.randomUUID(),
+                  store_id: storeId,
+                  customer_id: activeSale.customer_id,
+                  type: 'credit',
+                  amount_piasters: returnTotalPiasters,
+                  note: `مرتجع استبدال من فاتورة #${activeSale.id.slice(0, 6)}`,
+                  created_at: now,
+                };
+                await db.customer_ledger.put(creditEntry);
+                await enqueueOutbox(
+                  'customer_ledger',
+                  creditEntry.id,
+                  creditEntry as unknown as Record<string, unknown>,
+                );
+              }
+              if (exchangePaymentMethod === 'credit' && exchangeSaleId) {
+                const debitEntry: CustomerLedgerEntry = {
+                  id: crypto.randomUUID(),
+                  store_id: storeId,
+                  customer_id: activeSale.customer_id,
+                  type: 'debit',
+                  amount_piasters: exchangeTotalPiasters,
+                  note: `فاتورة استبدال آجل #${exchangeSaleId.slice(0, 6)}`,
+                  created_at: now,
+                };
+                await db.customer_ledger.put(debitEntry);
+                await enqueueOutbox(
+                  'customer_ledger',
+                  debitEntry.id,
+                  debitEntry as unknown as Record<string, unknown>,
+                );
+              }
             }
-            if (exchangePaymentMethod === 'credit' && exchangeSaleId) {
-              const debitEntry: CustomerLedgerEntry = {
-                id: crypto.randomUUID(),
-                store_id: storeId,
-                customer_id: activeSale.customer_id,
-                type: 'debit',
-                amount_piasters: exchangeTotalPiasters,
-                note: `فاتورة استبدال آجل #${exchangeSaleId.slice(0, 6)}`,
-                created_at: now,
-              };
-              await db.customer_ledger.put(debitEntry);
+          }
+
+          if (newExchangeSale) {
+            await db.sales.put(newExchangeSale);
+            await db.sale_items.bulkPut(newExchangeItems);
+            await db.stock_movements.bulkPut(exchangeMovements);
+
+            await enqueueOutbox(
+              'sales',
+              newExchangeSale.id,
+              newExchangeSale as unknown as Record<string, unknown>,
+            );
+            for (const si of newExchangeItems) {
+              await enqueueOutbox('sale_items', si.id, si as unknown as Record<string, unknown>);
+            }
+            for (const mv of exchangeMovements) {
               await enqueueOutbox(
-                'customer_ledger',
-                debitEntry.id,
-                debitEntry as unknown as Record<string, unknown>,
+                'stock_movements',
+                mv.id,
+                mv as unknown as Record<string, unknown>,
+              );
+            }
+            if (exchangePayment) {
+              await db.payments.put(exchangePayment);
+              await enqueueOutbox(
+                'payments',
+                exchangePayment.id,
+                exchangePayment as unknown as Record<string, unknown>,
               );
             }
           }
-        }
 
-        if (newExchangeSale) {
-          await db.sales.put(newExchangeSale);
-          await db.sale_items.bulkPut(newExchangeItems);
-          await db.stock_movements.bulkPut(exchangeMovements);
-
-          await enqueueOutbox(
-            'sales',
-            newExchangeSale.id,
-            newExchangeSale as unknown as Record<string, unknown>,
-          );
-          for (const si of newExchangeItems) {
-            await enqueueOutbox('sale_items', si.id, si as unknown as Record<string, unknown>);
-          }
-          for (const mv of exchangeMovements) {
-            await enqueueOutbox('stock_movements', mv.id, mv as unknown as Record<string, unknown>);
-          }
-          if (exchangePayment) {
-            await db.payments.put(exchangePayment);
-            await enqueueOutbox(
-              'payments',
-              exchangePayment.id,
-              exchangePayment as unknown as Record<string, unknown>,
-            );
-          }
-        }
-
-        await recordAuditLog({
-          storeId,
-          actorRole: role,
-          actorName: userName,
-          action: 'sale_return',
-          entityId: returnId,
-          details: `${operationMode === 'exchange' ? 'استبدال' : 'مرتجع'} على فاتورة #${activeSale.id.slice(0, 6)} بقيمة ${formatMoney(returnTotalPiasters)} ${settings.currencyLabel}`,
+          await recordAuditLog({
+            storeId,
+            actorRole: role,
+            actorName: userName,
+            action: 'sale_return',
+            entityId: returnId,
+            details: `${operationMode === 'exchange' ? 'استبدال' : 'مرتجع'} على فاتورة #${activeSale.id.slice(0, 6)} بقيمة ${formatMoney(returnTotalPiasters)} ${settings.currencyLabel}`,
+          });
+        },
+      );
+    } catch (err) {
+      if (err instanceof Error && err.message === 'NO_OPEN_SHIFT') {
+        setFeedback({
+          type: 'error',
+          text: 'الوردية مغلقة — افتح وردية كاشير جديدة قبل تسجيل المرتجع أو الاستبدال',
         });
-      },
-    );
+        return;
+      }
+      throw err;
+    }
 
     setLastPrintData({
       saleReturn: saleReturnRecord,
@@ -617,6 +659,15 @@ export function ReturnsExchangePage({
 
   return (
     <div className="space-y-5">
+      {shiftRequired && !openShift && (
+        <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-center gap-2 print:hidden">
+          <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>
+            لا توجد وردية مفتوحة حالياً — يجب فتح وردية كاشير أولاً قبل تسجيل أي مرتجع أو استبدال.
+          </span>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 print:hidden">
         <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden flex flex-col">
           <div className="p-4 border-b border-slate-100 space-y-3">
@@ -1037,7 +1088,7 @@ export function ReturnsExchangePage({
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  disabled={returnTotalPiasters <= 0}
+                  disabled={returnTotalPiasters <= 0 || (shiftRequired && !openShift)}
                   onClick={() => void handleConfirmOperation(false)}
                   className="py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-2"
                 >
@@ -1048,7 +1099,7 @@ export function ReturnsExchangePage({
                 </button>
                 <button
                   type="button"
-                  disabled={returnTotalPiasters <= 0}
+                  disabled={returnTotalPiasters <= 0 || (shiftRequired && !openShift)}
                   onClick={() => void handleConfirmOperation(true)}
                   className="py-3 px-4 rounded-xl bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-2"
                 >

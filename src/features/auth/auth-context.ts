@@ -1,5 +1,5 @@
 import { createContext, useContext } from 'react';
-import type { UserRole } from '../../core/types';
+import type { StoreMembership, UserRole } from '../../core/types';
 import type { RolePermissions } from '../../core/permissions';
 
 export interface AuthContextValue {
@@ -9,16 +9,15 @@ export interface AuthContextValue {
   userEmail: string | null;
   role: UserRole;
   permissions: RolePermissions;
+  memberships: StoreMembership[];
   isAuthenticated: boolean;
-  /** جاري فحص الجلسة المحفوظة. */
   isLoading: boolean;
-  /** Supabase مفعّل، فلازم تسجيل دخول قبل استخدام النظام. */
   requiresLogin: boolean;
-  /** المستخدم مسجل دخول لكن مش مضاف لأي متجر في store_members. */
   hasNoStore: boolean;
-  /** تبديل الدور اليدوي متاح في وضع العرض المحلي فقط. */
   canSwitchRole: boolean;
   setRole: (role: UserRole) => void;
+  switchStore: (targetStoreId: string) => void;
+  refreshMemberships: () => Promise<void>;
   signInWithSupabase: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
 }

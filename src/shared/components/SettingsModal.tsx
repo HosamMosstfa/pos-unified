@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react';
+import { useState, useEffect, type ChangeEvent, type FormEvent } from 'react';
 import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
@@ -13,8 +13,11 @@ import {
   Keyboard,
   ShieldAlert,
   KeyRound,
+  Building2,
+  UserPlus,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
+import { supabase, isSupabaseConfigured } from '../../infrastructure/supabase/client';
 import {
   hashPin,
   checkManagerPin,
@@ -23,7 +26,9 @@ import {
   validateNewPin,
   recordAuditLog,
 } from '../../core/security';
-import type { AuditLog } from '../../core/types';
+import { downloadCsvFile } from '../../core/exportCsv';
+import { formatMoney } from '../../core/money';
+import type { AuditLog, CurrencyCode, UserRole } from '../../core/types';
 import { useAuth } from '../../features/auth/auth-context';
 import { useSettings } from '../../features/settings/settings-context';
 
@@ -32,16 +37,52 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
+interface StoreStaffMember {
+  member_id: string;
+  user_id: string;
+  email: string;
+  role: UserRole;
+  created_at: string;
+}
+
+async function fetchStoreMembers(storeId: string): Promise<StoreStaffMember[]> {
+  if (!isSupabaseConfigured || !supabase || !storeId || !navigator.onLine) {
+    return [];
+  }
+  const { data, error } = await supabase.rpc('get_store_members', { p_store_id: storeId });
+  if (error || !Array.isArray(data)) return [];
+  return data as StoreStaffMember[];
+}
+
 export function SettingsModal({ open, onClose }: SettingsModalProps) {
-  const { storeId, role, userName } = useAuth();
+  const { storeId, role, userName, memberships, refreshMemberships } = useAuth();
   const { settings, updateSettings, resetSettings, exportBackupJson, importBackupJson } =
     useSettings();
-  const [tab, setTab] = useState<'store' | 'ux' | 'security' | 'backup'>('store');
+  const [tab, setTab] = useState<'store' | 'ux' | 'team' | 'security' | 'backup'>('store');
   const [backupMsg, setBackupMsg] = useState<string | null>(null);
 
   const [currentPin, setCurrentPin] = useState('');
   const [newPin, setNewPin] = useState('');
   const [pinStatus, setPinStatus] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const [staffList, setStaffList] = useState<StoreStaffMember[]>([]);
+  const [staffEmail, setStaffEmail] = useState('');
+  const [staffRole, setStaffRole] = useState<UserRole>('cashier');
+  const [newBranchName, setNewBranchName] = useState('');
+  const [teamMsg, setTeamMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!open || tab !== 'team' || role !== 'owner') return;
+    let cancelled = false;
+
+    void fetchStoreMembers(storeId).then((members) => {
+      if (!cancelled) setStaffList(members);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, role, storeId]);
 
   const recentAudits = useLiveQuery<AuditLog[], AuditLog[]>(
     async (): Promise<AuditLog[]> => {
@@ -58,6 +99,21 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
   );
 
   if (!open) return null;
+
+  const handleCurrencyChange = (nextCode: CurrencyCode) => {
+    if (nextCode === 'SAR') {
+      updateSettings({
+        currencyCode: 'SAR',
+        currencyLabel: 'ر.س',
+        vatPercent: settings.vatPercent === 0 ? 15 : settings.vatPercent,
+      });
+    } else {
+      updateSettings({
+        currencyCode: 'EGP',
+        currencyLabel: 'ج.م',
+      });
+    }
+  };
 
   const handleChangePin = async (e: FormEvent) => {
     e.preventDefault();
@@ -88,7 +144,60 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
     });
     setCurrentPin('');
     setNewPin('');
-    setPinStatus({ ok: true, text: 'تم تحديث رمز PIN بنجاح!' });
+    setPinStatus({ ok: true, text: 'تم تحديث رمز PIN ومزامنته بنجاح!' });
+  };
+
+  const handleAddStaff = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!supabase || !storeId) return;
+    setTeamMsg(null);
+    const { error } = await supabase.rpc('assign_store_member_by_email', {
+      p_store_id: storeId,
+      p_email: staffEmail.trim(),
+      p_role: staffRole,
+    });
+    if (error) {
+      setTeamMsg({ ok: false, text: error.message });
+      return;
+    }
+    setStaffEmail('');
+    setTeamMsg({ ok: true, text: 'تم حفظ صلاحية الموظف بنجاح' });
+    const updatedMembers = await fetchStoreMembers(storeId);
+    setStaffList(updatedMembers);
+  };
+
+  const handleCreateBranch = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!supabase || !storeId || !newBranchName.trim()) return;
+    setTeamMsg(null);
+    const { error } = await supabase.rpc('create_store_branch', {
+      p_parent_store_id: storeId,
+      p_branch_name: newBranchName.trim(),
+    });
+    if (error) {
+      setTeamMsg({ ok: false, text: error.message });
+      return;
+    }
+    setNewBranchName('');
+    setTeamMsg({ ok: true, text: 'تم إنشاء الفرع الجديد ويمكنك التبديل إليه من الشريط العلوي' });
+    await refreshMemberships();
+  };
+
+  const handleExportSalesCsv = async () => {
+    const sales = await db.sales.where('store_id').equals(storeId).toArray();
+    downloadCsvFile(
+      `sales-report-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['رقم الفاتورة', 'التاريخ', 'طريقة الدفع', 'الإجمالي الفرعي', 'الخصم', 'الضريبة', 'الصافي'],
+      sales.map((s) => [
+        s.invoice_no ?? s.id.slice(0, 8),
+        new Date(s.client_created_at).toLocaleString('ar-EG'),
+        s.payment_method,
+        formatMoney(s.subtotal_piasters, settings.currencyCode),
+        formatMoney(s.discount_piasters, settings.currencyCode),
+        formatMoney(s.vat_piasters ?? 0, settings.currencyCode),
+        formatMoney(s.total_piasters, settings.currencyCode),
+      ]),
+    );
   };
 
   const handleRestore = async (e: ChangeEvent<HTMLInputElement>) => {
@@ -132,7 +241,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
             }`}
           >
             <Store className="w-4 h-4" />
-            بيانات المتجر والضريبة
+            المتجر والعملة والضريبة
           </button>
           <button
             type="button"
@@ -144,8 +253,22 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
             }`}
           >
             <Sliders className="w-4 h-4" />
-            الكاشير والجملة والميزان
+            الكاشير والميزان
           </button>
+          {role === 'owner' && (
+            <button
+              type="button"
+              onClick={() => setTab('team')}
+              className={`px-3 py-2 rounded-t-xl text-xs font-bold flex items-center gap-1.5 border-b-2 ${
+                tab === 'team'
+                  ? 'border-emerald-600 text-emerald-700 bg-emerald-50/50'
+                  : 'border-transparent text-slate-500'
+              }`}
+            >
+              <Building2 className="w-4 h-4" />
+              الفروع والموظفين
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setTab('security')}
@@ -156,7 +279,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
             }`}
           >
             <ShieldAlert className="w-4 h-4" />
-            الحوكمة وسجل الرقابة
+            الحوكمة والرقابة
           </button>
           <button
             type="button"
@@ -168,7 +291,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
             }`}
           >
             <DatabaseBackup className="w-4 h-4" />
-            النسخ الاحتياطي
+            النسخ والتصدير
           </button>
         </div>
 
@@ -188,17 +311,15 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                 </div>
                 <div>
                   <label className="text-xs font-bold text-slate-600 block mb-1">
-                    العملة المستخدمة
+                    العملة ونظام الكسور
                   </label>
                   <select
-                    value={settings.currencyLabel}
-                    onChange={(e) => updateSettings({ currencyLabel: e.target.value })}
-                    className="w-full p-2.5 rounded-xl border border-slate-300 text-sm bg-white"
+                    value={settings.currencyCode}
+                    onChange={(e) => handleCurrencyChange(e.target.value as CurrencyCode)}
+                    className="w-full p-2.5 rounded-xl border border-slate-300 text-sm bg-white font-bold"
                   >
-                    <option value="ج.م">جنيه مصري (ج.م)</option>
-                    <option value="ر.س">ريال سعودي (ر.س)</option>
-                    <option value="د.إ">درهم إماراتي (د.إ)</option>
-                    <option value="$">دولار ($)</option>
+                    <option value="EGP">جنيه مصري (ج.م) — ربع ونصف جنيه فقط</option>
+                    <option value="SAR">ريال سعودي (ر.س) — بالهللات (0.01)</option>
                   </select>
                 </div>
                 <div>
@@ -229,7 +350,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
 
               <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
                 <p className="text-xs font-extrabold text-slate-800">
-                  إعدادات الفاتورة الضريبية ورمز الاستجابة السريع (TLV QR)
+                  إعدادات الفاتورة الضريبية ورمز الاستجابة السريع (ZATCA TLV QR)
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
@@ -439,6 +560,102 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
             </div>
           )}
 
+          {tab === 'team' && role === 'owner' && (
+            <div className="space-y-4 text-xs">
+              {!isSupabaseConfigured ? (
+                <p className="p-4 rounded-xl bg-amber-50 text-amber-800 font-bold">
+                  إدارة الفروع والموظفين تتطلب تفعيل الاتصال السحابي (Supabase).
+                </p>
+              ) : (
+                <>
+                  <form
+                    onSubmit={handleCreateBranch}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
+                  >
+                    <p className="font-extrabold text-slate-800 flex items-center gap-1.5">
+                      <Building2 className="w-4 h-4 text-indigo-600" />
+                      الفروع المرتبطة بحسابك ({memberships.length})
+                    </p>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        required
+                        placeholder="اسم الفرع الجديد (مثال: فرع الدمام - حي الشاطئ)"
+                        value={newBranchName}
+                        onChange={(e) => setNewBranchName(e.target.value)}
+                        className="flex-1 p-2.5 rounded-xl border border-slate-300 bg-white"
+                      />
+                      <button
+                        type="submit"
+                        className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold"
+                      >
+                        إنشاء فرع
+                      </button>
+                    </div>
+                  </form>
+
+                  <form
+                    onSubmit={handleAddStaff}
+                    className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5"
+                  >
+                    <p className="font-extrabold text-slate-800 flex items-center gap-1.5">
+                      <UserPlus className="w-4 h-4 text-emerald-600" />
+                      إضافة أو تعديل صلاحية موظف بالفرع الحالي
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                      <input
+                        type="email"
+                        required
+                        placeholder="البريد الإلكتروني للموظف"
+                        value={staffEmail}
+                        onChange={(e) => setStaffEmail(e.target.value)}
+                        className="sm:col-span-6 p-2.5 rounded-xl border border-slate-300 bg-white"
+                        dir="ltr"
+                      />
+                      <select
+                        value={staffRole}
+                        onChange={(e) => setStaffRole(e.target.value as UserRole)}
+                        className="sm:col-span-3 p-2.5 rounded-xl border border-slate-300 bg-white font-bold"
+                      >
+                        <option value="cashier">كاشير (Cashier)</option>
+                        <option value="manager">مدير (Manager)</option>
+                        <option value="owner">شريك مالك (Owner)</option>
+                      </select>
+                      <button
+                        type="submit"
+                        className="sm:col-span-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold"
+                      >
+                        حفظ الصلاحية
+                      </button>
+                    </div>
+                  </form>
+
+                  {teamMsg && (
+                    <p className={`font-bold ${teamMsg.ok ? 'text-emerald-700' : 'text-rose-600'}`}>
+                      {teamMsg.text}
+                    </p>
+                  )}
+
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="p-2.5 bg-slate-50 border-b border-slate-200 font-bold text-slate-700">
+                      طاقم العمل في الفرع الحالي
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {staffList.map((m) => (
+                        <div key={m.member_id} className="p-2.5 flex items-center justify-between">
+                          <span className="font-mono text-slate-800">{m.email}</span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 font-bold text-slate-700">
+                            {m.role}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+
           {tab === 'security' && (
             <div className="space-y-4">
               <form
@@ -447,7 +664,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
               >
                 <p className="font-bold text-slate-800 flex items-center gap-1.5">
                   <KeyRound className="w-4 h-4 text-emerald-600" />
-                  تغيير رمز الأمان للمدير والمالك (PIN)
+                  تغيير رمز الأمان للمدير والمالك (PIN — متزامن سحابياً)
                 </p>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   <input
@@ -517,13 +734,7 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
           {tab === 'backup' && (
             <div className="space-y-4">
               <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
-                <p className="font-bold text-slate-800 text-xs">
-                  تصدير نسخة احتياطية كاملة (جميع الـ 15 جدولاً بصيغة JSON)
-                </p>
-                <p className="text-[0.7rem] text-slate-500">
-                  يشمل الأصناف، المبيعات، المرتجعات، الموردين، المشتريات، العملاء، الديون، الورديات،
-                  وسجل الرقابة.
-                </p>
+                <p className="font-bold text-slate-800 text-xs">التصدير والنسخ الاحتياطي الشامل</p>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -531,7 +742,16 @@ export function SettingsModal({ open, onClose }: SettingsModalProps) {
                     className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
                   >
                     <Download className="w-4 h-4" />
-                    تحميل نسخة احتياطية كاملة
+                    نسخة احتياطية كاملة (JSON)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleExportSalesCsv()}
+                    className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                  >
+                    <Download className="w-4 h-4" />
+                    تصدير المبيعات (Excel / CSV)
                   </button>
 
                   <label className="cursor-pointer px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold inline-flex items-center gap-1.5">

@@ -53,22 +53,26 @@ import type {
   CustomerLedgerEntry,
   Customer,
   HeldCart,
+  CurrencyCode,
 } from '../../core/types';
-import { formatMoney, toPiasters } from '../../core/money';
+import { formatMoney, getCurrencyStep, snapPiasters, toPiasters } from '../../core/money';
 
 interface PosPageProps {
   offlineSimulated: boolean;
 }
 
-function getPackUnitPrice(product: Product): number | undefined {
+function getPackUnitPrice(product: Product, currency: CurrencyCode): number | undefined {
   return product.pack_size && product.pack_size > 0 && product.pack_price_piasters
-    ? Math.round(product.pack_price_piasters / product.pack_size / 100) * 100
+    ? snapPiasters(product.pack_price_piasters / product.pack_size, currency)
     : undefined;
 }
 
 export function PosPage({ offlineSimulated }: PosPageProps) {
   const { storeId, storeName, role, userName } = useAuth();
   const { settings, playBeep } = useSettings();
+
+  const moneyStep = getCurrencyStep(settings.currencyCode);
+  const quickCashNotes = settings.currencyCode === 'SAR' ? [10, 50, 100, 500] : [50, 100, 200];
 
   const barcodeInputRef = useRef<HTMLInputElement>(null);
   const [barcodeQuery, setBarcodeQuery] = useState('');
@@ -251,7 +255,8 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         const existing = prev.find((i) => i.product.id === product.id);
         const nextQty = Number(((existing?.qty ?? 0) + qtyToAdd).toFixed(3));
         const effectiveOverride =
-          packOverridePrice ?? (existing?.unitLabel ? getPackUnitPrice(product) : undefined);
+          packOverridePrice ??
+          (existing?.unitLabel ? getPackUnitPrice(product, settings.currencyCode) : undefined);
         const { effectivePrice, isWholesaleApplied } = resolveLinePricing(
           product,
           nextQty,
@@ -274,7 +279,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         return [...prev, { product: pricedProduct, qty: nextQty, isWholesaleApplied, unitLabel }];
       });
     },
-    [playBeep, resolveLinePricing],
+    [playBeep, resolveLinePricing, settings.currencyCode],
   );
 
   const tryAddProduct = useCallback(
@@ -344,8 +349,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           parsedQty = packProduct.pack_size;
           scannedUnitLabel = packProduct.pack_name ?? 'كرتونة';
           if (packProduct.pack_price_piasters && packProduct.pack_price_piasters > 0) {
-            packOverridePrice =
-              Math.round(packProduct.pack_price_piasters / packProduct.pack_size / 100) * 100;
+            packOverridePrice = getPackUnitPrice(packProduct, settings.currencyCode);
           }
         }
       }
@@ -360,7 +364,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       setBarcodeQuery('');
       barcodeInputRef.current?.focus();
     },
-    [settings.scaleBarcodePrefix, storeId, tryAddProduct],
+    [settings.scaleBarcodePrefix, settings.currencyCode, storeId, tryAddProduct],
   );
 
   useBarcodeScanner((code) => {
@@ -396,7 +400,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     const { effectivePrice, isWholesaleApplied } = resolveLinePricing(
       originalProduct,
       nextQty,
-      targetItem.unitLabel ? getPackUnitPrice(originalProduct) : undefined,
+      targetItem.unitLabel ? getPackUnitPrice(originalProduct, settings.currencyCode) : undefined,
     );
     if (delta > 0) {
       const stock = await getSingleProductStock(storeId, productId);
@@ -425,16 +429,17 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   const subtotalPiasters = useMemo(
     () =>
       cart.reduce(
-        (sum, item) => sum + Math.round((item.product.price_piasters * item.qty) / 100) * 100,
+        (sum, item) =>
+          sum + snapPiasters(item.product.price_piasters * item.qty, settings.currencyCode),
         0,
       ),
-    [cart],
+    [cart, settings.currencyCode],
   );
 
   const discountPiasters = useMemo(() => {
-    const raw = Math.max(0, toPiasters(discountInput || 0));
+    const raw = Math.max(0, toPiasters(discountInput || 0, settings.currencyCode));
     return Math.min(subtotalPiasters, raw);
-  }, [discountInput, subtotalPiasters]);
+  }, [discountInput, subtotalPiasters, settings.currencyCode]);
 
   const cartTax = useMemo(
     () =>
@@ -453,22 +458,28 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   );
 
   const vatBreakdown = useMemo(() => {
-    const roundedVat = Math.round(cartTax.vatPiasters / 100) * 100;
+    const snappedVat = snapPiasters(cartTax.vatPiasters, settings.currencyCode);
     const netAfterDiscount = Math.max(0, subtotalPiasters - discountPiasters);
     const grandTotal = settings.vatIncludedInPrice
       ? netAfterDiscount
-      : netAfterDiscount + roundedVat;
+      : netAfterDiscount + snappedVat;
     return {
-      vatPiasters: roundedVat,
+      vatPiasters: snappedVat,
       grandTotalPiasters: grandTotal,
     };
-  }, [cartTax.vatPiasters, subtotalPiasters, discountPiasters, settings.vatIncludedInPrice]);
+  }, [
+    cartTax.vatPiasters,
+    subtotalPiasters,
+    discountPiasters,
+    settings.vatIncludedInPrice,
+    settings.currencyCode,
+  ]);
 
   const totalPiasters = vatBreakdown.grandTotalPiasters;
 
   const tenderedPiasters = useMemo(
-    () => Math.max(0, toPiasters(tenderedInput || 0)),
-    [tenderedInput],
+    () => Math.max(0, toPiasters(tenderedInput || 0, settings.currencyCode)),
+    [tenderedInput, settings.currencyCode],
   );
 
   const changePiasters = useMemo(() => {
@@ -477,18 +488,18 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   }, [paymentMethod, tenderedPiasters, totalPiasters]);
 
   const splitBreakdown = useMemo(() => {
-    const cash = Math.max(0, toPiasters(splitCashInput || 0));
-    const card = Math.max(0, toPiasters(splitCardInput || 0));
-    const credit = Math.max(0, toPiasters(splitCreditInput || 0));
+    const cash = Math.max(0, toPiasters(splitCashInput || 0, settings.currencyCode));
+    const card = Math.max(0, toPiasters(splitCardInput || 0, settings.currencyCode));
+    const credit = Math.max(0, toPiasters(splitCreditInput || 0, settings.currencyCode));
     return { cash, card, credit, sum: cash + card + credit };
-  }, [splitCashInput, splitCardInput, splitCreditInput]);
+  }, [splitCashInput, splitCardInput, splitCreditInput, settings.currencyCode]);
 
   const handleHoldCurrentCart = useCallback(async () => {
     if (cart.length === 0) return;
     const held: HeldCart = {
       id: crypto.randomUUID(),
       store_id: storeId,
-      label: `فاتورة معلقة (${cart.length} أصناف) — ${formatMoney(totalPiasters)} ${settings.currencyLabel}`,
+      label: `فاتورة معلقة (${cart.length} أصناف) — ${formatMoney(totalPiasters, settings.currencyCode)} ${settings.currencyLabel}`,
       items: cart,
       discount_input: discountInput,
       customer_id: selectedCustomerId,
@@ -501,7 +512,15 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     setTenderedInput('');
     setMobilePane('catalog');
     setFeedback({ type: 'success', text: 'تم تعليق الفاتورة بنجاح — يمكنك استرجاعها في أي وقت' });
-  }, [cart, storeId, totalPiasters, settings.currencyLabel, discountInput, selectedCustomerId]);
+  }, [
+    cart,
+    storeId,
+    totalPiasters,
+    settings.currencyCode,
+    settings.currencyLabel,
+    discountInput,
+    selectedCustomerId,
+  ]);
 
   const handleResumeHeldCart = async (held: HeldCart) => {
     setCart(held.items);
@@ -551,7 +570,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       if (paymentMethod === 'split' && splitBreakdown.sum !== totalPiasters) {
         setFeedback({
           type: 'error',
-          text: `مجموع الدفع المختلط (${formatMoney(splitBreakdown.sum)}) لا يساوي صافي الفاتورة (${formatMoney(totalPiasters)})`,
+          text: `مجموع الدفع المختلط (${formatMoney(splitBreakdown.sum, settings.currencyCode)}) لا يساوي صافي الفاتورة (${formatMoney(totalPiasters, settings.currencyCode)})`,
         });
         return;
       }
@@ -563,7 +582,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       ) {
         setFeedback({
           type: 'error',
-          text: `المبلغ المدفوع (${formatMoney(tenderedPiasters)}) أقل من الإجمالي (${formatMoney(totalPiasters)})`,
+          text: `المبلغ المدفوع (${formatMoney(tenderedPiasters, settings.currencyCode)}) أقل من الإجمالي (${formatMoney(totalPiasters, settings.currencyCode)})`,
         });
         return;
       }
@@ -605,7 +624,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         if (currentDebt + creditRequired > customer.credit_limit_piasters) {
           setFeedback({
             type: 'error',
-            text: `المبلغ الآجل يتجاوز سقف ائتمان العميل (${formatMoney(customer.credit_limit_piasters)} ${settings.currencyLabel})`,
+            text: `المبلغ الآجل يتجاوز سقف ائتمان العميل (${formatMoney(customer.credit_limit_piasters, settings.currencyCode)} ${settings.currencyLabel})`,
           });
           return;
         }
@@ -638,7 +657,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         price_piasters: item.product.price_piasters,
         cost_piasters: item.product.cost_piasters,
         vat_percent: cartTax.lines[idx]?.vatPercent ?? 0,
-        vat_piasters: Math.round((cartTax.lines[idx]?.vatPiasters ?? 0) / 100) * 100,
+        vat_piasters: snapPiasters(cartTax.lines[idx]?.vatPiasters ?? 0, settings.currencyCode),
       }));
 
       const movements: StockMovement[] = cart.map((item) => ({
@@ -772,7 +791,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 actorName: userName,
                 action: 'sale_discount',
                 entityId: saleId,
-                details: `خصم بقيمة ${formatMoney(discountPiasters)} ${settings.currencyLabel} على الفاتورة #${saleId.slice(0, 6)}`,
+                details: `خصم بقيمة ${formatMoney(discountPiasters, settings.currencyCode)} ${settings.currencyLabel} على الفاتورة #${saleId.slice(0, 6)}`,
               });
             }
           },
@@ -820,6 +839,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     [
       cart,
       shiftRequired,
+      settings.currencyCode,
       settings.currencyLabel,
       openShift,
       subtotalPiasters,
@@ -897,7 +917,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           السلة ({cart.length})
           {totalPiasters > 0 && (
             <span className="px-1.5 py-0.5 rounded-md bg-black/20 text-[0.65rem]">
-              {formatMoney(totalPiasters)}
+              {formatMoney(totalPiasters, settings.currencyCode)}
             </span>
           )}
         </button>
@@ -1029,7 +1049,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                           <div className="space-y-1.5 pt-1.5 border-t border-slate-100">
                             <div className="flex items-center justify-between gap-1">
                               <span className="font-extrabold text-xs text-emerald-700">
-                                {formatMoney(product.price_piasters)}{' '}
+                                {formatMoney(product.price_piasters, settings.currencyCode)}{' '}
                                 <span className="text-[0.65rem] font-normal">
                                   {settings.currencyLabel}
                                 </span>
@@ -1054,7 +1074,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                                   void tryAddProduct(
                                     product,
                                     product.pack_size!,
-                                    getPackUnitPrice(product),
+                                    getPackUnitPrice(product, settings.currencyCode),
                                     product.pack_name ?? 'كرتونة',
                                   )
                                 }
@@ -1185,7 +1205,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                       )}
                     </div>
                     <p className="text-[0.7rem] text-slate-400">
-                      {formatMoney(product.price_piasters)} × {qty}
+                      {formatMoney(product.price_piasters, settings.currencyCode)} × {qty}
                     </p>
                   </div>
 
@@ -1210,7 +1230,10 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                       <Plus className="w-3.5 h-3.5" />
                     </button>
                     <span className="w-16 text-left font-extrabold text-xs text-slate-800">
-                      {formatMoney(Math.round((product.price_piasters * qty) / 100) * 100)}
+                      {formatMoney(
+                        snapPiasters(product.price_piasters * qty, settings.currencyCode),
+                        settings.currencyCode,
+                      )}
                     </span>
                     <button
                       type="button"
@@ -1230,7 +1253,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               <Percent className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
               <input
                 type="number"
-                step="1"
+                step={moneyStep}
                 min="0"
                 placeholder={`خصم على الفاتورة (${settings.currencyLabel})`}
                 value={discountInput}
@@ -1295,14 +1318,14 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 <div className="flex items-center gap-1">
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     placeholder="المدفوع..."
                     value={tenderedInput}
                     onChange={(e) => setTenderedInput(e.target.value)}
                     className="flex-1 min-w-0 p-1.5 rounded-lg border border-slate-300 bg-slate-50 text-xs font-bold"
                   />
-                  {[50, 100, 200].map((note) => (
+                  {quickCashNotes.map((note) => (
                     <button
                       key={note}
                       type="button"
@@ -1317,7 +1340,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <div className="flex items-center justify-between text-emerald-700 font-extrabold px-1">
                     <span>الباقي للعميل:</span>
                     <span>
-                      {formatMoney(changePiasters)} {settings.currencyLabel}
+                      {formatMoney(changePiasters, settings.currencyCode)} {settings.currencyLabel}
                     </span>
                   </div>
                 )}
@@ -1330,7 +1353,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <label className="text-[0.65rem] font-bold text-slate-500 block">نقدي</label>
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     value={splitCashInput}
                     onChange={(e) => setSplitCashInput(e.target.value)}
@@ -1341,7 +1364,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <label className="text-[0.65rem] font-bold text-slate-500 block">بطاقة</label>
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     value={splitCardInput}
                     onChange={(e) => setSplitCardInput(e.target.value)}
@@ -1352,7 +1375,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <label className="text-[0.65rem] font-bold text-slate-500 block">آجل</label>
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     value={splitCreditInput}
                     onChange={(e) => setSplitCreditInput(e.target.value)}
@@ -1383,18 +1406,19 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 <p className="text-[0.7rem] text-slate-400">الصافي المطلوب</p>
                 {discountPiasters > 0 && (
                   <p className="text-[0.65rem] text-amber-300">
-                    خصم: {formatMoney(discountPiasters)} {settings.currencyLabel}
+                    خصم: {formatMoney(discountPiasters, settings.currencyCode)}{' '}
+                    {settings.currencyLabel}
                   </p>
                 )}
                 {vatBreakdown.vatPiasters > 0 && (
                   <p className="text-[0.65rem] text-slate-300">
                     ضريبة ({cartTax.byRate.map((r) => `${r.percent}%`).join(' + ')}):{' '}
-                    {formatMoney(vatBreakdown.vatPiasters)}
+                    {formatMoney(vatBreakdown.vatPiasters, settings.currencyCode)}
                   </p>
                 )}
               </div>
               <p className="text-xl sm:text-2xl font-extrabold text-emerald-400">
-                {formatMoney(totalPiasters)}{' '}
+                {formatMoney(totalPiasters, settings.currencyCode)}{' '}
                 <span className="text-xs font-normal">{settings.currencyLabel}</span>
               </p>
             </div>

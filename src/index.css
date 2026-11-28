@@ -16,7 +16,6 @@
     overscroll-behavior: none;
   }
 
-  /* ضبط تدرج الخطوط حسب مقاس الشاشة لراحة العين */
   html {
     font-size: 14.5px;
   }
@@ -33,7 +32,6 @@
     }
   }
 
-  /* شاشات كبيرة: نكبّر الأساس علشان كل الأحجام (rem) تكبر معاه */
   @media (min-width: 1536px) {
     html {
       font-size: 17px;
@@ -46,7 +44,6 @@
     }
   }
 
-  /* وضع شاشات اللمس الكبيرة */
   html.touch-large {
     font-size: 17px;
   }
@@ -57,7 +54,6 @@
     }
   }
 
-  /* إغلاق الإطار الرئيسي للتطبيق ومنع السكرولبار الخارجي */
   #root > div {
     height: 100dvh;
     max-height: 100dvh;
@@ -81,7 +77,50 @@
   }
 }
 
-/* تخصيص Scrollbar داخلي ناعم ومريح للعين */
+html.dark body,
+html.dark #root,
+html.dark #root > div {
+  background-color: #0f172a;
+  color: #f1f5f9;
+}
+
+html.dark .bg-white {
+  background-color: #1e293b !important;
+}
+
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/40,
+html.dark .bg-slate-50\/70,
+html.dark .bg-slate-50\/90 {
+  background-color: #0f172a !important;
+}
+
+html.dark .bg-slate-100 {
+  background-color: #334155 !important;
+}
+
+html.dark .border-slate-100,
+html.dark .border-slate-200,
+html.dark .border-slate-300 {
+  border-color: #334155 !important;
+}
+
+html.dark .text-slate-800,
+html.dark .text-slate-700 {
+  color: #f1f5f9 !important;
+}
+
+html.dark .text-slate-600,
+html.dark .text-slate-500 {
+  color: #cbd5e1 !important;
+}
+
+html.dark input,
+html.dark select {
+  background-color: #0f172a !important;
+  color: #f8fafc !important;
+}
+
 .custom-scrollbar {
   scrollbar-width: thin;
   scrollbar-color: #cbd5e1 transparent;
@@ -109,7 +148,6 @@
   background-color: #94a3b8;
 }
 
-/* إخفاء شريط التمرير مع بقاء السحب باللمس للتصنيفات الأفقية */
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
@@ -119,7 +157,6 @@
   display: none;
 }
 
-/* ضبط الطباعة الحرارية وفواتير 80mm وملصقات الباركود */
 @media print {
   html,
   body,
@@ -130,5 +167,6 @@
     max-height: none !important;
     overflow: visible !important;
     background: #ffffff !important;
+    color: #000000 !important;
   }
 }

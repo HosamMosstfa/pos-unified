@@ -1,17 +1,22 @@
 import { useState, useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { db } from '../../infrastructure/db/dexie';
+import { supabase, isSupabaseConfigured } from '../../infrastructure/supabase/client';
+import { setActiveCurrency } from '../../core/money';
 import type { StoreSettings } from '../../core/types';
+import { useAuth } from '../auth/auth-context';
 import {
   SettingsContext,
   DEFAULT_STORE_SETTINGS,
   type SettingsContextValue,
 } from './settings-context';
 
-const STORAGE_KEY = 'unified_pos_store_settings_v1';
+function storageKeyForStore(storeId: string): string {
+  return `unified_pos_store_settings_v2_${storeId || 'default'}`;
+}
 
-function loadInitialSettings(): StoreSettings {
+function loadLocalSettings(storeId: string): StoreSettings {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(storageKeyForStore(storeId));
     if (!raw) return DEFAULT_STORE_SETTINGS;
     return { ...DEFAULT_STORE_SETTINGS, ...(JSON.parse(raw) as Partial<StoreSettings>) };
   } catch {
@@ -20,25 +25,79 @@ function loadInitialSettings(): StoreSettings {
 }
 
 export function SettingsProvider({ children }: { children: ReactNode }) {
-  const [settings, setSettings] = useState<StoreSettings>(loadInitialSettings);
+  const { storeId, role } = useAuth();
+  const [storeState, setStoreState] = useState<{ forStoreId: string; data: StoreSettings }>(() => ({
+    forStoreId: storeId,
+    data: loadLocalSettings(storeId),
+  }));
 
-  // وضع اللمس الكبير يتطبق على كل الصفحات (مش صفحة الكاشير بس)
+  const settings = storeState.forStoreId === storeId ? storeState.data : loadLocalSettings(storeId);
+
+  useEffect(() => {
+    setActiveCurrency(settings.currencyCode);
+  }, [settings.currencyCode]);
+
   useEffect(() => {
     document.documentElement.classList.toggle('touch-large', Boolean(settings.touchLargeMode));
   }, [settings.touchLargeMode]);
 
-  const updateSettings = useCallback((patch: Partial<StoreSettings>) => {
-    setSettings((prev) => {
-      const next = { ...prev, ...patch };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      return next;
-    });
-  }, []);
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', settings.themeMode === 'dark');
+  }, [settings.themeMode]);
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase || !storeId || !navigator.onLine) return;
+    let cancelled = false;
+
+    void supabase
+      .from('stores')
+      .select('settings')
+      .eq('id', storeId)
+      .maybeSingle()
+      .then(({ data }) => {
+        if (cancelled || !data?.settings || typeof data.settings !== 'object') return;
+        const remote = data.settings as Partial<StoreSettings>;
+        setStoreState((prev) => {
+          const base = prev.forStoreId === storeId ? prev.data : loadLocalSettings(storeId);
+          const merged = { ...base, ...remote };
+          localStorage.setItem(storageKeyForStore(storeId), JSON.stringify(merged));
+          return { forStoreId: storeId, data: merged };
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [storeId]);
+
+  const updateSettings = useCallback(
+    (patch: Partial<StoreSettings>) => {
+      setStoreState((prev) => {
+        const base = prev.forStoreId === storeId ? prev.data : loadLocalSettings(storeId);
+        const next = { ...base, ...patch };
+        localStorage.setItem(storageKeyForStore(storeId), JSON.stringify(next));
+        if (
+          isSupabaseConfigured &&
+          supabase &&
+          storeId &&
+          navigator.onLine &&
+          (role === 'owner' || role === 'manager')
+        ) {
+          void supabase.rpc('update_store_settings', {
+            p_store_id: storeId,
+            p_settings: patch,
+          });
+        }
+        return { forStoreId: storeId, data: next };
+      });
+    },
+    [storeId, role],
+  );
 
   const resetSettings = useCallback(() => {
-    localStorage.removeItem(STORAGE_KEY);
-    setSettings(DEFAULT_STORE_SETTINGS);
-  }, []);
+    localStorage.removeItem(storageKeyForStore(storeId));
+    setStoreState({ forStoreId: storeId, data: DEFAULT_STORE_SETTINGS });
+  }, [storeId]);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
 
@@ -48,7 +107,6 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      // سياق صوت واحد يُعاد استخدامه (المتصفح بيحدد عدد السياقات المفتوحة)
       const ctx = audioCtxRef.current ?? new AudioCtx();
       audioCtxRef.current = ctx;
       if (ctx.state === 'suspended') void ctx.resume();
@@ -63,7 +121,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
       osc.start();
       osc.stop(ctx.currentTime + 0.08);
     } catch {
-      // تجاهل حظر الصوت قبل تفاعل المستخدم
+      /* ignore */
     }
   }, [settings.enableScannerBeep]);
 

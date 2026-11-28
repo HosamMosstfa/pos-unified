@@ -1,5 +1,6 @@
 import { db } from '../infrastructure/db/dexie';
 import { calculateVatPiasters } from './taxAndQr';
+import { getActiveCurrency, snapPiasters } from './money';
 
 export function getDeviceCode(): string {
   const key = 'pos_device_code_v1';
@@ -60,23 +61,26 @@ export function computeCartTax(
   defaultVatPercent: number,
   vatIncludedInPrice: boolean,
 ): CartTaxResult {
-  const grosses = inputs.map((l) => Math.round((l.pricePiasters * l.qty) / 100) * 100);
+  const currency = getActiveCurrency();
+  const stepUnit = currency === 'EGP' ? 25 : 1;
+
+  const grosses = inputs.map((l) => snapPiasters(l.pricePiasters * l.qty, currency));
   const subtotal = grosses.reduce((a, b) => a + b, 0);
-  const discount = Math.min(Math.max(0, Math.round(discountPiasters / 100) * 100), subtotal);
+  const discount = Math.min(Math.max(0, snapPiasters(discountPiasters, currency)), subtotal);
 
-  const subtotalUnits = Math.round(subtotal / 100);
-  const discountUnits = Math.round(discount / 100);
-  const grossUnits = grosses.map((g) => Math.round(g / 100));
+  const subtotalSteps = Math.round(subtotal / stepUnit);
+  const discountSteps = Math.round(discount / stepUnit);
+  const grossSteps = grosses.map((g) => Math.round(g / stepUnit));
 
-  const shareUnits: number[] = grossUnits.map((gu) =>
-    subtotalUnits > 0 ? Math.floor((gu * discountUnits) / subtotalUnits) : 0,
+  const shareSteps: number[] = grossSteps.map((gs) =>
+    subtotalSteps > 0 ? Math.floor((gs * discountSteps) / subtotalSteps) : 0,
   );
-  let remainderUnits = discountUnits - shareUnits.reduce((a, b) => a + b, 0);
-  for (let i = shareUnits.length - 1; i >= 0 && remainderUnits > 0; i--) {
-    const room = grossUnits[i] - shareUnits[i];
-    const add = Math.min(room, remainderUnits);
-    shareUnits[i] += add;
-    remainderUnits -= add;
+  let remainderSteps = discountSteps - shareSteps.reduce((a, b) => a + b, 0);
+  for (let i = shareSteps.length - 1; i >= 0 && remainderSteps > 0; i--) {
+    const room = grossSteps[i] - shareSteps[i];
+    const add = Math.min(room, remainderSteps);
+    shareSteps[i] += add;
+    remainderSteps -= add;
   }
 
   const rateTotals = new Map<number, number>();
@@ -85,10 +89,10 @@ export function computeCartTax(
   const lines: TaxLineResult[] = inputs.map((l, i) => {
     const percent =
       l.vatPercent === null || l.vatPercent === undefined ? defaultVatPercent : l.vatPercent;
-    const discountShare = shareUnits[i] * 100;
+    const discountShare = shareSteps[i] * stepUnit;
     const net = grosses[i] - discountShare;
     const calc = calculateVatPiasters(net, percent, vatIncludedInPrice);
-    const lineVat = Math.round(calc.vatPiasters / 100) * 100;
+    const lineVat = snapPiasters(calc.vatPiasters, currency);
     const lineTotal = vatIncludedInPrice ? net : net + lineVat;
 
     vatTotal += lineVat;

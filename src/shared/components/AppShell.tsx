@@ -18,6 +18,9 @@ import {
   Search,
   Settings,
   KeyRound,
+  Building2,
+  Moon,
+  Sun,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { flushOutbox, pullDeltaFromSupabase } from '../../infrastructure/sync/outboxService';
@@ -61,20 +64,21 @@ export function AppShell({
     role,
     setRole,
     permissions,
+    memberships,
+    switchStore,
     isAuthenticated,
     canSwitchRole,
     userEmail,
     signInWithSupabase,
     signOut,
   } = useAuth();
-  const { settings } = useSettings();
+  const { settings, updateSettings } = useSettings();
 
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
 
-  // قفل PIN لتبديل الصلاحيات
   const [pendingRole, setPendingRole] = useState<UserRole | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [pinError, setPinError] = useState<string | null>(null);
@@ -214,7 +218,9 @@ export function AppShell({
             </div>
             <div>
               <h1 className="font-extrabold text-base text-slate-800">{displayStoreName}</h1>
-              <p className="text-xs text-slate-400">نقاط بيع سريعة • Offline-First</p>
+              <p className="text-xs text-slate-400">
+                نقاط بيع سريعة • {settings.currencyLabel} • Offline-First
+              </p>
             </div>
           </div>
 
@@ -233,6 +239,23 @@ export function AppShell({
           </button>
 
           <div className="flex flex-wrap items-center gap-2">
+            {memberships.length > 1 && (
+              <div className="flex items-center gap-1.5 bg-indigo-50 border border-indigo-200 px-3 py-1.5 rounded-xl text-xs">
+                <Building2 className="w-4 h-4 text-indigo-600" />
+                <select
+                  value={storeId}
+                  onChange={(e) => switchStore(e.target.value)}
+                  className="bg-transparent font-bold text-indigo-900 focus:outline-none"
+                >
+                  {memberships.map((m) => (
+                    <option key={m.store_id} value={m.store_id}>
+                      {m.store_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             <div className="flex items-center gap-1.5 bg-slate-100 px-3 py-1.5 rounded-xl text-xs">
               <ShieldCheck className="w-4 h-4 text-emerald-600" />
               <select
@@ -284,12 +307,27 @@ export function AppShell({
               {isOffline ? 'أوفلاين' : 'متصل'}
             </button>
 
+            <button
+              type="button"
+              onClick={() =>
+                updateSettings({ themeMode: settings.themeMode === 'dark' ? 'light' : 'dark' })
+              }
+              className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
+              title="تبديل الوضع الليلي والنهاري"
+            >
+              {settings.themeMode === 'dark' ? (
+                <Sun className="w-4 h-4 text-amber-500" />
+              ) : (
+                <Moon className="w-4 h-4" />
+              )}
+            </button>
+
             {permissions.canManageSettings && (
               <button
                 type="button"
                 onClick={onOpenSettings}
                 className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
-                title="تخصيص المتجر والأمان"
+                title="تخصيص المتجر والأمان والفروع"
               >
                 <Settings className="w-4 h-4" />
               </button>
@@ -374,7 +412,6 @@ export function AppShell({
         {children}
       </main>
 
-      {/* نافذة التحقق من PIN عند التبديل لدور المدير أو المالك */}
       {pendingRole && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-2xl max-w-xs w-full p-5 max-h-[92dvh] overflow-y-auto custom-scrollbar shadow-2xl space-y-4">
@@ -395,7 +432,7 @@ export function AppShell({
             <form onSubmit={handleVerifyPinSubmit} className="space-y-3">
               <p className="text-xs text-slate-500">
                 أدخل رمز PIN للانتقال إلى وضع{' '}
-                <strong>{pendingRole === 'owner' ? 'صاحب المحل' : 'المدير'}</strong> .
+                <strong>{pendingRole === 'owner' ? 'صاحب المحل' : 'المدير'}</strong>.
               </p>
               <input
                 type="password"

@@ -12,21 +12,31 @@ import {
   Power,
   Layers,
   CalendarClock,
+  Download,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { getStockMapForProductIds } from '../../infrastructure/db/aggregators';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
 import { recordAuditLog } from '../../core/security';
+import { downloadCsvFile } from '../../core/exportCsv';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
 import { useSettings } from '../settings/settings-context';
 import type { Product, StockMovement } from '../../core/types';
-import { formatMoney, toPiasters } from '../../core/money';
+import { formatMoney, getCurrencyStep, toPiasters } from '../../core/money';
+
+function formatEditableInput(piasters: number): string {
+  if (!piasters) return '0';
+  const val = piasters / 100;
+  return piasters % 100 === 0 ? String(val) : val.toFixed(2);
+}
 
 export function ProductsPage() {
   const { storeId, role, userName } = useAuth();
   const { settings } = useSettings();
+
+  const moneyStep = getCurrencyStep(settings.currencyCode);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
@@ -125,21 +135,19 @@ export function ProductsPage() {
     setName(product.name);
     setCategory(product.category);
     setBarcode(product.barcode);
-    setCostInput(String(Math.round(product.cost_piasters / 100)));
-    setPriceInput(String(Math.round(product.price_piasters / 100)));
+    setCostInput(formatEditableInput(product.cost_piasters));
+    setPriceInput(formatEditableInput(product.price_piasters));
     setMinStockInput(String(product.min_stock));
     setInitialStockInput('0');
     setWholesaleMinQtyInput(product.wholesale_min_qty ? String(product.wholesale_min_qty) : '');
     setWholesalePriceInput(
-      product.wholesale_price_piasters
-        ? String(Math.round(product.wholesale_price_piasters / 100))
-        : '',
+      product.wholesale_price_piasters ? formatEditableInput(product.wholesale_price_piasters) : '',
     );
     setPackName(product.pack_name ?? '');
     setPackBarcode(product.pack_barcode ?? '');
     setPackSizeInput(product.pack_size ? String(product.pack_size) : '');
     setPackPriceInput(
-      product.pack_price_piasters ? String(Math.round(product.pack_price_piasters / 100)) : '',
+      product.pack_price_piasters ? formatEditableInput(product.pack_price_piasters) : '',
     );
     setExpiryDate(product.nearest_expiry_date ?? product.expiry_date ?? '');
     setVatInput(
@@ -184,14 +192,14 @@ export function ProductsPage() {
     }
 
     const now = new Date().toISOString();
-    const costPiasters = Math.max(0, toPiasters(costInput || 0));
-    const pricePiasters = Math.max(0, toPiasters(priceInput || 0));
+    const costPiasters = Math.max(0, toPiasters(costInput || 0, settings.currencyCode));
+    const pricePiasters = Math.max(0, toPiasters(priceInput || 0, settings.currencyCode));
     const minStock = Math.max(0, parseInt(minStockInput || '0', 10));
 
     const wholesaleMinQty = parseInt(wholesaleMinQtyInput || '0', 10);
-    const wholesalePricePiasters = toPiasters(wholesalePriceInput || 0);
+    const wholesalePricePiasters = toPiasters(wholesalePriceInput || 0, settings.currencyCode);
     const packSize = parseInt(packSizeInput || '0', 10);
-    const packPricePiasters = toPiasters(packPriceInput || 0);
+    const packPricePiasters = toPiasters(packPriceInput || 0, settings.currencyCode);
     const cleanExpiry = expiryDate.trim() || undefined;
     const parsedVat = vatInput.trim() === '' ? null : Number(vatInput);
     if (parsedVat !== null && (!Number.isFinite(parsedVat) || parsedVat < 0 || parsedVat > 100)) {
@@ -237,7 +245,7 @@ export function ProductsPage() {
           actorName: userName,
           action: 'price_change',
           entityId: updated.id,
-          details: `تعديل سعر (${updated.name}): البيع من ${formatMoney(editingProduct.price_piasters)} إلى ${formatMoney(pricePiasters)}`,
+          details: `تعديل سعر (${updated.name}): البيع من ${formatMoney(editingProduct.price_piasters, settings.currencyCode)} إلى ${formatMoney(pricePiasters, settings.currencyCode)}`,
         });
       }
 
@@ -298,6 +306,30 @@ export function ProductsPage() {
     void flushOutbox(false);
   };
 
+  const handleExportCsv = async () => {
+    const all = await db.products.where('store_id').equals(storeId).toArray();
+    const stockMap = await getStockMapForProductIds(
+      storeId,
+      all.map((p) => p.id),
+    );
+    downloadCsvFile(
+      `products-${new Date().toISOString().slice(0, 10)}.csv`,
+      ['الاسم', 'التصنيف', 'الباركود', 'التكلفة', 'سعر البيع', 'سعر الجملة', 'الرصيد', 'الصلاحية'],
+      all.map((p) => [
+        p.name,
+        p.category,
+        p.barcode,
+        formatMoney(p.cost_piasters, settings.currencyCode),
+        formatMoney(p.price_piasters, settings.currencyCode),
+        p.wholesale_price_piasters
+          ? formatMoney(p.wholesale_price_piasters, settings.currencyCode)
+          : '',
+        stockMap[p.id] ?? 0,
+        p.nearest_expiry_date ?? p.expiry_date ?? '',
+      ]),
+    );
+  };
+
   return (
     <div className="h-full w-full flex flex-col min-h-0 overflow-hidden gap-3">
       <div className="shrink-0 bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
@@ -308,7 +340,7 @@ export function ProductsPage() {
           </h2>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 flex-1 max-w-md justify-end">
+        <div className="flex flex-wrap items-center gap-2 flex-1 max-w-lg justify-end">
           <div className="relative flex-1 min-w-44">
             <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
             <input
@@ -322,6 +354,15 @@ export function ProductsPage() {
               className="w-full pr-9 pl-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-none"
             />
           </div>
+
+          <button
+            type="button"
+            onClick={() => void handleExportCsv()}
+            className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5 shrink-0"
+          >
+            <Download className="w-4 h-4" />
+            CSV
+          </button>
 
           <button
             type="button"
@@ -401,15 +442,18 @@ export function ProductsPage() {
                         )}
                       </td>
                       <td className="p-3 text-slate-600 whitespace-nowrap">
-                        {formatMoney(p.cost_piasters)} {settings.currencyLabel}
+                        {formatMoney(p.cost_piasters, settings.currencyCode)}{' '}
+                        {settings.currencyLabel}
                       </td>
                       <td className="p-3 whitespace-nowrap">
                         <div className="font-extrabold text-emerald-700">
-                          {formatMoney(p.price_piasters)} {settings.currencyLabel}
+                          {formatMoney(p.price_piasters, settings.currencyCode)}{' '}
+                          {settings.currencyLabel}
                         </div>
                         {p.wholesale_price_piasters && p.wholesale_min_qty && (
                           <div className="text-[0.65rem] font-bold text-amber-700">
-                            جملة ({p.wholesale_min_qty}+): {formatMoney(p.wholesale_price_piasters)}
+                            جملة ({p.wholesale_min_qty}+):{' '}
+                            {formatMoney(p.wholesale_price_piasters, settings.currencyCode)}
                           </div>
                         )}
                       </td>
@@ -560,7 +604,7 @@ export function ProductsPage() {
                     step="0.01"
                     value={vatInput}
                     onChange={(e) => setVatInput(e.target.value)}
-                    placeholder="مثال: 14"
+                    placeholder="مثال: 15"
                     className="w-full p-2.5 rounded-xl border border-slate-300"
                   />
                 </div>
@@ -573,7 +617,7 @@ export function ProductsPage() {
                   </label>
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     required
                     value={costInput}
@@ -587,7 +631,7 @@ export function ProductsPage() {
                   </label>
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     required
                     value={priceInput}
@@ -634,7 +678,7 @@ export function ProductsPage() {
                   />
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     placeholder={`سعر الجملة للقطعة (${settings.currencyLabel})`}
                     value={wholesalePriceInput}
@@ -673,7 +717,7 @@ export function ProductsPage() {
                   />
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     min="0"
                     placeholder="سعر الكرتونة"
                     value={packPriceInput}

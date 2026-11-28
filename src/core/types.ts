@@ -1,5 +1,14 @@
 export type UserRole = 'owner' | 'manager' | 'cashier';
 
+export type CurrencyCode = 'EGP' | 'SAR';
+
+export interface StoreMembership {
+  store_id: string;
+  store_name: string;
+  role: UserRole;
+  parent_store_id?: string | null;
+}
+
 export interface Product {
   id: string;
   store_id: string;
@@ -19,7 +28,6 @@ export interface Product {
   nearest_expiry_date?: string;
   min_stock: number;
   is_active: boolean;
-  /** نسبة ضريبة الصنف. فاضي = النسبة العامة من الإعدادات، 0 = معفي. */
   vat_percent?: number | null;
   updated_at: string;
 }
@@ -36,7 +44,6 @@ export interface Sale {
   store_id: string;
   shift_id: string | null;
   customer_id: string | null;
-  /** رقم الفاتورة المتسلسل: كود الجهاز + رقم بدون فجوات */
   invoice_no?: string;
   payment_method: 'cash' | 'card' | 'credit' | 'split';
   subtotal_piasters: number;
@@ -77,6 +84,7 @@ export interface SaleReturn {
   customer_id: string | null;
   refund_method: 'cash' | 'credit_note' | 'exchange';
   return_total_piasters: number;
+  vat_piasters?: number;
   exchange_sale_id?: string | null;
   net_difference_piasters: number;
   items: SaleReturnItem[];
@@ -227,6 +235,7 @@ export interface StoreSettings {
   storePhone: string;
   storeAddress: string;
   receiptFooter: string;
+  currencyCode: CurrencyCode;
   currencyLabel: string;
   defaultCreditLimit: number;
   enableScannerBeep: boolean;
@@ -241,6 +250,7 @@ export interface StoreSettings {
   vatIncludedInPrice: boolean;
   blindShiftClose: boolean;
   enableWholesaleAutoPrice: boolean;
+  themeMode: 'light' | 'dark';
 }
 
 export type OutboxTable =

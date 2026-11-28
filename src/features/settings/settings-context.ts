@@ -4,8 +4,9 @@ import type { StoreSettings } from '../../core/types';
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   customStoreName: '',
   storePhone: '01000000000',
-  storeAddress: 'الشارع الرئيسي - أسيوط',
+  storeAddress: 'الشارع الرئيسي',
   receiptFooter: 'شكراً لتسوقكم معنا — البضاعة المباعة ترد وتستبدل خلال 14 يوماً',
+  currencyCode: 'EGP',
   currencyLabel: 'ج.م',
   defaultCreditLimit: 500,
   enableScannerBeep: true,
@@ -20,6 +21,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   vatIncludedInPrice: true,
   blindShiftClose: true,
   enableWholesaleAutoPrice: true,
+  themeMode: 'light',
 };
 
 export interface SettingsContextValue {

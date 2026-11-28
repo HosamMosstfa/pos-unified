@@ -1,18 +1,19 @@
--- ============================================================================
--- Unified POS (الكاشير الموحد) - Schema + RLS  (Supabase / PostgreSQL)
--- شغّله مرة واحدة في Supabase SQL Editor. التعديلات بعد كده في ملفات جديدة.
--- ============================================================================
-
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- ----------------------------------------------------------------------------
--- 1. المتاجر والأعضاء
+-- 1. المتاجر والفروع والأعضاء
 -- ----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.stores (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  parent_store_id UUID NULL REFERENCES public.stores(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
+  settings JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.stores
+  ADD COLUMN IF NOT EXISTS parent_store_id UUID NULL REFERENCES public.stores(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS settings JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 CREATE TABLE IF NOT EXISTS public.store_members (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -35,12 +36,10 @@ CREATE OR REPLACE FUNCTION public.has_store_role(p_store_id UUID, p_roles TEXT[]
 RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public
 AS $$SELECT EXISTS ( SELECT 1 FROM public.store_members WHERE store_id = p_store_id AND user_id = auth.uid() AND role = ANY(p_roles) );$$;
 
--- توقيت السيرفر (لكشف انحراف ساعة الجهاز)
 CREATE OR REPLACE FUNCTION public.get_server_time()
 RETURNS TIMESTAMPTZ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public
 AS $$SELECT now();$$;
 
--- synced_at دايمًا بتوقيت السيرفر، والعميل مش بيقدر يحدده
 CREATE OR REPLACE FUNCTION public.set_server_synced_at()
 RETURNS TRIGGER LANGUAGE plpgsql
 AS $$ BEGIN NEW.synced_at := clock_timestamp(); RETURN NEW; END; $$;
@@ -109,7 +108,6 @@ CREATE TABLE IF NOT EXISTS public.shifts (
   synced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
 
--- ---- جداول الإضافة فقط (Append-only) ----
 CREATE TABLE IF NOT EXISTS public.sales (
   id UUID PRIMARY KEY,
   store_id UUID NOT NULL REFERENCES public.stores(id) ON DELETE CASCADE,
@@ -147,6 +145,7 @@ CREATE TABLE IF NOT EXISTS public.sale_returns (
   customer_id UUID NULL REFERENCES public.customers(id) ON DELETE SET NULL,
   refund_method TEXT NOT NULL CHECK (refund_method IN ('cash', 'credit_note', 'exchange')),
   return_total_piasters BIGINT NOT NULL,
+  vat_piasters BIGINT NOT NULL DEFAULT 0,
   exchange_sale_id UUID NULL,
   net_difference_piasters BIGINT NOT NULL,
   items JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -154,6 +153,9 @@ CREATE TABLE IF NOT EXISTS public.sale_returns (
   created_at TIMESTAMPTZ NOT NULL,
   synced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
+
+ALTER TABLE public.sale_returns
+  ADD COLUMN IF NOT EXISTS vat_piasters BIGINT NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS public.payments (
   id UUID PRIMARY KEY,
@@ -244,7 +246,6 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 -- ----------------------------------------------------------------------------
 DO $$ DECLARE t TEXT; BEGIN FOREACH t IN ARRAY ARRAY[ 'products','customers','suppliers','shifts','sales','sale_items', 'sale_returns','payments','stock_movements','customer_ledger', 'purchase_invoices','supplier_ledger','shift_expenses','audit_logs' ] LOOP EXECUTE format('CREATE INDEX IF NOT EXISTS idx_\%I_store_synced ON public.\%I(store_id, synced_at, id)', t, t); EXECUTE format('DROP TRIGGER IF EXISTS trg_\%I_synced_at ON public.\%I', t, t); EXECUTE format('CREATE TRIGGER trg_\%I_synced_at BEFORE INSERT OR UPDATE ON public.\%I FOR EACH ROW EXECUTE FUNCTION public.set_server_synced_at()', t, t); END LOOP; END $$;
 
--- التكلفة في بنود الفاتورة بتتحسب من السيرفر (الكاشير مش شايف التكلفة ومش بيحددها)
 CREATE OR REPLACE FUNCTION public.set_sale_item_cost()
 RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
 AS $$ BEGIN SELECT p.cost_piasters INTO NEW.cost_piasters FROM public.products p WHERE p.id = NEW.product_id AND p.store_id = NEW.store_id; IF NEW.cost_piasters IS NULL THEN NEW.cost_piasters := 0; END IF; RETURN NEW; END $$;
@@ -258,78 +259,121 @@ FOR EACH ROW EXECUTE FUNCTION public.set_sale_item_cost();
 -- ----------------------------------------------------------------------------
 DO $$ DECLARE t TEXT; BEGIN FOREACH t IN ARRAY ARRAY[ 'stores','store_members','products','customers','suppliers','shifts','sales', 'sale_items','sale_returns','payments','stock_movements','customer_ledger', 'purchase_invoices','supplier_ledger','shift_expenses','audit_logs' ] LOOP EXECUTE format('ALTER TABLE public.\%I ENABLE ROW LEVEL SECURITY', t); END LOOP; END $$;
 
--- stores / store_members (الإنشاء والتعديل من SQL Editor أو service_role فقط)
+DROP POLICY IF EXISTS stores_select_member ON public.stores;
 CREATE POLICY stores_select_member ON public.stores
   FOR SELECT USING (public.is_store_member(id));
 
+DROP POLICY IF EXISTS store_members_select ON public.store_members;
 CREATE POLICY store_members_select ON public.store_members
   FOR SELECT USING (user_id = auth.uid() OR public.has_store_role(store_id, ARRAY['owner']));
+
+DROP POLICY IF EXISTS store_members_manage_owner ON public.store_members;
 CREATE POLICY store_members_manage_owner ON public.store_members
   FOR ALL USING (public.has_store_role(store_id, ARRAY['owner']))
   WITH CHECK (public.has_store_role(store_id, ARRAY['owner']));
 
--- products: الكل يقرأ، الكتابة عبر upsert_products (مدير/مالك)، المالك فقط يحذف
+DROP POLICY IF EXISTS products_select ON public.products;
 CREATE POLICY products_select ON public.products
   FOR SELECT USING (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS products_delete ON public.products;
 CREATE POLICY products_delete ON public.products
   FOR DELETE USING (public.has_store_role(store_id, ARRAY['owner']));
 
--- customers
+DROP POLICY IF EXISTS customers_select ON public.customers;
 CREATE POLICY customers_select ON public.customers
   FOR SELECT USING (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS customers_insert ON public.customers;
 CREATE POLICY customers_insert ON public.customers
   FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS customers_update ON public.customers;
 CREATE POLICY customers_update ON public.customers
   FOR UPDATE USING (public.has_store_role(store_id, ARRAY['owner','manager']))
   WITH CHECK (public.has_store_role(store_id, ARRAY['owner','manager']));
 
--- suppliers / purchases / supplier ledger: المدير والمالك
+DROP POLICY IF EXISTS suppliers_manager_all ON public.suppliers;
 CREATE POLICY suppliers_manager_all ON public.suppliers
   FOR ALL USING (public.has_store_role(store_id, ARRAY['owner','manager']))
   WITH CHECK (public.has_store_role(store_id, ARRAY['owner','manager']));
+
+DROP POLICY IF EXISTS purchase_invoices_select ON public.purchase_invoices;
 CREATE POLICY purchase_invoices_select ON public.purchase_invoices
   FOR SELECT USING (public.has_store_role(store_id, ARRAY['owner','manager']));
+
+DROP POLICY IF EXISTS purchase_invoices_insert ON public.purchase_invoices;
 CREATE POLICY purchase_invoices_insert ON public.purchase_invoices
   FOR INSERT WITH CHECK (public.has_store_role(store_id, ARRAY['owner','manager']));
+
+DROP POLICY IF EXISTS supplier_ledger_select ON public.supplier_ledger;
 CREATE POLICY supplier_ledger_select ON public.supplier_ledger
   FOR SELECT USING (public.has_store_role(store_id, ARRAY['owner','manager']));
+
+DROP POLICY IF EXISTS supplier_ledger_insert ON public.supplier_ledger;
 CREATE POLICY supplier_ledger_insert ON public.supplier_ledger
   FOR INSERT WITH CHECK (public.has_store_role(store_id, ARRAY['owner','manager']));
 
--- shifts: أي عضو يفتح وردية، والتعديل (الإغلاق) للمدير/المالك أو لعضو (الكاشير بيقفل ورديته)
+DROP POLICY IF EXISTS shifts_select ON public.shifts;
 CREATE POLICY shifts_select ON public.shifts
   FOR SELECT USING (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS shifts_insert ON public.shifts;
 CREATE POLICY shifts_insert ON public.shifts
   FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS shifts_update ON public.shifts;
 CREATE POLICY shifts_update ON public.shifts
   FOR UPDATE USING (public.is_store_member(store_id))
   WITH CHECK (public.is_store_member(store_id));
 
--- Append-only: SELECT و INSERT فقط
+DROP POLICY IF EXISTS sales_select ON public.sales;
 CREATE POLICY sales_select ON public.sales FOR SELECT USING (public.is_store_member(store_id));
+DROP POLICY IF EXISTS sales_insert ON public.sales;
 CREATE POLICY sales_insert ON public.sales FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS sale_items_select ON public.sale_items;
 CREATE POLICY sale_items_select ON public.sale_items FOR SELECT USING (public.is_store_member(store_id));
+DROP POLICY IF EXISTS sale_items_insert ON public.sale_items;
 CREATE POLICY sale_items_insert ON public.sale_items FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS sale_returns_select ON public.sale_returns;
 CREATE POLICY sale_returns_select ON public.sale_returns FOR SELECT USING (public.is_store_member(store_id));
+DROP POLICY IF EXISTS sale_returns_insert ON public.sale_returns;
 CREATE POLICY sale_returns_insert ON public.sale_returns FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS payments_select ON public.payments;
 CREATE POLICY payments_select ON public.payments FOR SELECT USING (public.is_store_member(store_id));
+DROP POLICY IF EXISTS payments_insert ON public.payments;
 CREATE POLICY payments_insert ON public.payments FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS stock_movements_select ON public.stock_movements;
 CREATE POLICY stock_movements_select ON public.stock_movements FOR SELECT USING (public.is_store_member(store_id));
+DROP POLICY IF EXISTS stock_movements_insert ON public.stock_movements;
 CREATE POLICY stock_movements_insert ON public.stock_movements FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS customer_ledger_select ON public.customer_ledger;
 CREATE POLICY customer_ledger_select ON public.customer_ledger FOR SELECT USING (public.is_store_member(store_id));
+DROP POLICY IF EXISTS customer_ledger_insert ON public.customer_ledger;
 CREATE POLICY customer_ledger_insert ON public.customer_ledger FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS shift_expenses_select ON public.shift_expenses;
 CREATE POLICY shift_expenses_select ON public.shift_expenses FOR SELECT USING (public.is_store_member(store_id));
+DROP POLICY IF EXISTS shift_expenses_insert ON public.shift_expenses;
 CREATE POLICY shift_expenses_insert ON public.shift_expenses FOR INSERT WITH CHECK (public.is_store_member(store_id));
+
+DROP POLICY IF EXISTS audit_logs_select ON public.audit_logs;
 CREATE POLICY audit_logs_select ON public.audit_logs FOR SELECT USING (public.has_store_role(store_id, ARRAY['owner','manager']));
+DROP POLICY IF EXISTS audit_logs_insert ON public.audit_logs;
 CREATE POLICY audit_logs_insert ON public.audit_logs FOR INSERT WITH CHECK (public.is_store_member(store_id));
 
 -- ----------------------------------------------------------------------------
--- 6. صلاحيات الجداول والأعمدة
+-- 6. صلاحيات الجداول والأعمدة والدوال السحابية
 -- ----------------------------------------------------------------------------
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
 
 GRANT SELECT ON public.stores, public.store_members TO authenticated;
-GRANT INSERT, UPDATE, DELETE ON public.store_members TO authenticated;  -- محكومة بـ RLS (owner فقط)
+GRANT INSERT, UPDATE, DELETE ON public.store_members TO authenticated;
 
 GRANT SELECT, INSERT, UPDATE ON public.customers, public.shifts TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.suppliers TO authenticated;
@@ -339,7 +383,6 @@ GRANT SELECT, INSERT ON
   public.supplier_ledger, public.shift_expenses, public.audit_logs
 TO authenticated;
 
--- products: الكاشير ما يقدرش يقرا cost_piasters (المدير/المالك بيقروها من الدالة تحت)
 GRANT SELECT (
   id, store_id, name, category, barcode, price_piasters,
   wholesale_price_piasters, wholesale_min_qty, unit_name,
@@ -347,10 +390,8 @@ GRANT SELECT (
   expiry_date, nearest_expiry_date, min_stock, is_active,
   vat_percent, updated_at, synced_at
 ) ON public.products TO authenticated;
-GRANT DELETE ON public.products TO authenticated;  -- محكومة بـ RLS (المالك فقط)
--- كتابة الأصناف (إضافة/تعديل) بتتم عبر upsert_products فقط (تحت)
+GRANT DELETE ON public.products TO authenticated;
 
--- المدير والمالك بس: منتجات كاملة بالتكلفة (للسحب التدريجي)
 CREATE OR REPLACE FUNCTION public.get_products_with_cost(
   p_store_id UUID, p_since TIMESTAMPTZ DEFAULT '-infinity', p_after_id UUID DEFAULT NULL
 )
@@ -358,26 +399,112 @@ RETURNS SETOF public.products
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public
 AS $$ SELECT * FROM public.products WHERE store_id = p_store_id AND public.has_store_role(p_store_id, ARRAY['owner','manager']) AND (synced_at > p_since OR (synced_at = p_since AND (p_after_id IS NULL OR id > p_after_id))) ORDER BY synced_at ASC, id ASC LIMIT 500; $$;
 
-
--- كتابة الأصناف (للمدير والمالك فقط): الـ client بيبعت مصفوفة JSON بنفس أعمدة الجدول
 CREATE OR REPLACE FUNCTION public.upsert_products(p_rows JSONB)
 RETURNS INTEGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
 AS $$ DECLARE r JSONB; n INTEGER := 0; sid UUID; BEGIN FOR r IN SELECT * FROM jsonb_array_elements(p_rows) LOOP sid := (r->>'store_id')::uuid; IF NOT public.has_store_role(sid, ARRAY['owner','manager']) THEN RAISE EXCEPTION 'not allowed' USING ERRCODE = '42501'; END IF; INSERT INTO public.products AS p ( id, store_id, name, category, barcode, cost_piasters, price_piasters, wholesale_price_piasters, wholesale_min_qty, unit_name, pack_name, pack_barcode, pack_size, pack_price_piasters, expiry_date, nearest_expiry_date, min_stock, is_active, vat_percent, updated_at ) VALUES ( (r->>'id')::uuid, sid, r->>'name', COALESCE(r->>'category','عام'), r->>'barcode', COALESCE((r->>'cost_piasters')::bigint,0), COALESCE((r->>'price_piasters')::bigint,0), (r->>'wholesale_price_piasters')::bigint, (r->>'wholesale_min_qty')::int, r->>'unit_name', r->>'pack_name', r->>'pack_barcode', (r->>'pack_size')::int, (r->>'pack_price_piasters')::bigint, r->>'expiry_date', r->>'nearest_expiry_date', COALESCE((r->>'min_stock')::int,5), COALESCE((r->>'is_active')::boolean,true), (r->>'vat_percent')::numeric, COALESCE((r->>'updated_at')::timestamptz, now()) ) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, category = EXCLUDED.category, barcode = EXCLUDED.barcode, cost_piasters = EXCLUDED.cost_piasters, price_piasters = EXCLUDED.price_piasters, wholesale_price_piasters = EXCLUDED.wholesale_price_piasters, wholesale_min_qty = EXCLUDED.wholesale_min_qty, unit_name = EXCLUDED.unit_name, pack_name = EXCLUDED.pack_name, pack_barcode = EXCLUDED.pack_barcode, pack_size = EXCLUDED.pack_size, pack_price_piasters = EXCLUDED.pack_price_piasters, expiry_date = EXCLUDED.expiry_date, nearest_expiry_date = EXCLUDED.nearest_expiry_date, min_stock = EXCLUDED.min_stock, is_active = EXCLUDED.is_active, vat_percent = EXCLUDED.vat_percent, updated_at = EXCLUDED.updated_at WHERE p.store_id = EXCLUDED.store_id; n := n + 1; END LOOP; RETURN n; END $$;
 
-GRANT EXECUTE ON FUNCTION public.upsert_products(JSONB) TO authenticated;
-REVOKE EXECUTE ON FUNCTION public.upsert_products(JSONB) FROM anon, public;
+-- مزامنة إعدادات المتجر ورمز PIN سحابياً للمدير والمالك
+CREATE OR REPLACE FUNCTION public.update_store_settings(p_store_id UUID, p_settings JSONB)
+RETURNS VOID
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+  IF NOT public.has_store_role(p_store_id, ARRAY['owner','manager']) THEN
+    RAISE EXCEPTION 'not allowed' USING ERRCODE = '42501';
+  END IF;
+  UPDATE public.stores
+  SET settings = COALESCE(settings, '{}'::jsonb) || COALESCE(p_settings, '{}'::jsonb)
+  WHERE id = p_store_id;
+END;
+$$;
 
+-- إنشاء فرع جديد وربط المالك به تلقائياً
+CREATE OR REPLACE FUNCTION public.create_store_branch(p_parent_store_id UUID, p_branch_name TEXT)
+RETURNS UUID
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+  v_new_store_id UUID;
+  v_parent_settings JSONB;
+BEGIN
+  IF NOT public.has_store_role(p_parent_store_id, ARRAY['owner']) THEN
+    RAISE EXCEPTION 'only owner can create branches' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT settings INTO v_parent_settings FROM public.stores WHERE id = p_parent_store_id;
+
+  INSERT INTO public.stores (parent_store_id, name, settings)
+  VALUES (p_parent_store_id, trim(p_branch_name), COALESCE(v_parent_settings, '{}'::jsonb))
+  RETURNING id INTO v_new_store_id;
+
+  INSERT INTO public.store_members (store_id, user_id, role)
+  VALUES (v_new_store_id, auth.uid(), 'owner');
+
+  RETURN v_new_store_id;
+END;
+$$;
+
+-- جلب موظفي المتجر للمالك
+CREATE OR REPLACE FUNCTION public.get_store_members(p_store_id UUID)
+RETURNS TABLE (member_id UUID, user_id UUID, email TEXT, role TEXT, created_at TIMESTAMPTZ)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public
+AS $$
+BEGIN
+  IF NOT public.has_store_role(p_store_id, ARRAY['owner']) THEN
+    RAISE EXCEPTION 'not allowed' USING ERRCODE = '42501';
+  END IF;
+
+  RETURN QUERY
+  SELECT sm.id, sm.user_id, u.email::TEXT, sm.role, sm.created_at
+  FROM public.store_members sm
+  JOIN auth.users u ON u.id = sm.user_id
+  WHERE sm.store_id = p_store_id
+  ORDER BY sm.created_at ASC;
+END;
+$$;
+
+-- إضافة أو تحديث دور موظف بالبريد الإلكتروني
+CREATE OR REPLACE FUNCTION public.assign_store_member_by_email(p_store_id UUID, p_email TEXT, p_role TEXT)
+RETURNS VOID
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
+AS $$
+DECLARE
+  v_user_id UUID;
+BEGIN
+  IF NOT public.has_store_role(p_store_id, ARRAY['owner']) THEN
+    RAISE EXCEPTION 'only owner can manage staff' USING ERRCODE = '42501';
+  END IF;
+
+  IF p_role NOT IN ('owner', 'manager', 'cashier') THEN
+    RAISE EXCEPTION 'invalid role';
+  END IF;
+
+  SELECT id INTO v_user_id FROM auth.users WHERE lower(email) = lower(trim(p_email)) LIMIT 1;
+  IF v_user_id IS NULL THEN
+    RAISE EXCEPTION 'المستخدم غير مسجل في النظام بعد — يجب إنشاء حساب له أولاً';
+  END IF;
+
+  INSERT INTO public.store_members (store_id, user_id, role)
+  VALUES (p_store_id, v_user_id, p_role)
+  ON CONFLICT (store_id, user_id) DO UPDATE SET role = EXCLUDED.role;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.upsert_products(JSONB) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.update_store_settings(UUID, JSONB) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.create_store_branch(UUID, TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.get_store_members(UUID) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.assign_store_member_by_email(UUID, TEXT, TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.get_server_time() TO authenticated;
 GRANT EXECUTE ON FUNCTION public.get_products_with_cost(UUID, TIMESTAMPTZ, UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.is_store_member(UUID) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.has_store_role(UUID, TEXT[]) TO authenticated;
+
+REVOKE EXECUTE ON FUNCTION public.upsert_products(JSONB) FROM anon, public;
+REVOKE EXECUTE ON FUNCTION public.update_store_settings(UUID, JSONB) FROM anon, public;
+REVOKE EXECUTE ON FUNCTION public.create_store_branch(UUID, TEXT) FROM anon, public;
+REVOKE EXECUTE ON FUNCTION public.get_store_members(UUID) FROM anon, public;
+REVOKE EXECUTE ON FUNCTION public.assign_store_member_by_email(UUID, TEXT, TEXT) FROM anon, public;
 REVOKE EXECUTE ON FUNCTION public.get_products_with_cost(UUID, TIMESTAMPTZ, UUID) FROM anon, public;
 REVOKE EXECUTE ON FUNCTION public.get_server_time() FROM anon, public;
-
--- ----------------------------------------------------------------------------
--- 7. أول متجر ومالك (شغّل ده يدويًا بعد إنشاء مستخدم من Authentication → Users)
--- ----------------------------------------------------------------------------
--- INSERT INTO public.stores(name) VALUES ('اسم المحل') RETURNING id;
--- INSERT INTO public.store_members(store_id, user_id, role)
--- VALUES ('<store_id>', '<user_id>', 'owner');

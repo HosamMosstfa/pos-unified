@@ -62,7 +62,7 @@ interface PosPageProps {
 
 function getPackUnitPrice(product: Product): number | undefined {
   return product.pack_size && product.pack_size > 0 && product.pack_price_piasters
-    ? Math.round(product.pack_price_piasters / product.pack_size)
+    ? Math.round(product.pack_price_piasters / product.pack_size / 100) * 100
     : undefined;
 }
 
@@ -248,7 +248,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       setCart((prev) => {
         const existing = prev.find((i) => i.product.id === product.id);
         const nextQty = Number(((existing?.qty ?? 0) + qtyToAdd).toFixed(3));
-        // لو السطر ده أصلاً كرتونة، نحافظ على سعر الكرتونة حتى لو الإضافة بالقطعة
         const effectiveOverride =
           packOverridePrice ?? (existing?.unitLabel ? getPackUnitPrice(product) : undefined);
         const { effectivePrice, isWholesaleApplied } = resolveLinePricing(
@@ -276,7 +275,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     [playBeep, resolveLinePricing],
   );
 
-  /** إضافة صنف للسلة بعد فحص الصلاحية والرصيد (للمسح وللضغط من الكتالوج). */
   const tryAddProduct = useCallback(
     async (product: Product, qty: number, packOverridePrice?: number, unitLabel?: string) => {
       const todayIso = new Date().toLocaleDateString('en-CA');
@@ -344,7 +342,8 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           parsedQty = packProduct.pack_size;
           scannedUnitLabel = packProduct.pack_name ?? 'كرتونة';
           if (packProduct.pack_price_piasters && packProduct.pack_price_piasters > 0) {
-            packOverridePrice = Math.round(packProduct.pack_price_piasters / packProduct.pack_size);
+            packOverridePrice =
+              Math.round(packProduct.pack_price_piasters / packProduct.pack_size / 100) * 100;
           }
         }
       }
@@ -422,7 +421,11 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   };
 
   const subtotalPiasters = useMemo(
-    () => cart.reduce((sum, item) => sum + Math.round(item.product.price_piasters * item.qty), 0),
+    () =>
+      cart.reduce(
+        (sum, item) => sum + Math.round((item.product.price_piasters * item.qty) / 100) * 100,
+        0,
+      ),
     [cart],
   );
 
@@ -431,7 +434,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     return Math.min(subtotalPiasters, raw);
   }, [discountInput, subtotalPiasters]);
 
-  // ضريبة كل صنف بنسبته (الصنف المعفي = 0، وغير المحدد = النسبة العامة)
   const cartTax = useMemo(
     () =>
       computeCartTax(
@@ -448,10 +450,17 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
     [cart, discountPiasters, settings.vatPercent, settings.vatIncludedInPrice],
   );
 
-  const vatBreakdown = {
-    vatPiasters: cartTax.vatPiasters,
-    grandTotalPiasters: cartTax.grandTotalPiasters,
-  };
+  const vatBreakdown = useMemo(() => {
+    const roundedVat = Math.round(cartTax.vatPiasters / 100) * 100;
+    const netAfterDiscount = Math.max(0, subtotalPiasters - discountPiasters);
+    const grandTotal = settings.vatIncludedInPrice
+      ? netAfterDiscount
+      : netAfterDiscount + roundedVat;
+    return {
+      vatPiasters: roundedVat,
+      grandTotalPiasters: grandTotal,
+    };
+  }, [cartTax.vatPiasters, subtotalPiasters, discountPiasters, settings.vatIncludedInPrice]);
 
   const totalPiasters = vatBreakdown.grandTotalPiasters;
 
@@ -557,7 +566,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         return;
       }
 
-      // فحص الرصيد وقت الحفظ (الكاشير ممنوع يبيع بالسالب، المدير يقدر بعد تأكيد)
       const requiredByProduct = new Map<string, { name: string; qty: number }>();
       for (const item of cart) {
         const prev = requiredByProduct.get(item.product.id);
@@ -628,7 +636,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         price_piasters: item.product.price_piasters,
         cost_piasters: item.product.cost_piasters,
         vat_percent: cartTax.lines[idx]?.vatPercent ?? 0,
-        vat_piasters: cartTax.lines[idx]?.vatPiasters ?? 0,
+        vat_piasters: Math.round((cartTax.lines[idx]?.vatPiasters ?? 0) / 100) * 100,
       }));
 
       const movements: StockMovement[] = cart.map((item) => ({
@@ -701,7 +709,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           db.counters,
         ],
         async () => {
-          // رقم الفاتورة بيتحجز ويتحفظ في نفس الـ transaction: مفيش فجوات
           saleRecord.invoice_no = await reserveInvoiceNumber(storeId);
           await db.sales.put(saleRecord);
           await db.sale_items.bulkPut(saleItemsRecords);
@@ -837,7 +844,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
 
   return (
     <div className="h-full w-full flex flex-col min-h-0 overflow-hidden">
-      {/* شريط تبديل سريع للموبايل والتابلت فقط (< lg) */}
       <div className="lg:hidden shrink-0 grid grid-cols-2 gap-2 mb-2.5 bg-white p-1.5 rounded-2xl border border-slate-200 shadow-sm print:hidden">
         <button
           type="button"
@@ -870,9 +876,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         </button>
       </div>
 
-      {/* الشبكة الرئيسية المقفولة على ارتفاع الشاشة */}
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-3.5 overflow-hidden print:hidden">
-        {/* قسم الكتالوج والباركود */}
         <div
           className={`lg:col-span-7 xl:col-span-8 h-full min-h-0 flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden ${
             mobilePane === 'catalog' ? 'flex' : 'hidden lg:flex'
@@ -1061,7 +1065,6 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           )}
         </div>
 
-        {/* قسم السلة والدفع */}
         <div
           className={`lg:col-span-5 xl:col-span-4 h-full min-h-0 flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden ${
             mobilePane === 'cart' ? 'flex' : 'hidden lg:flex'
@@ -1171,7 +1174,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                       <Plus className="w-3.5 h-3.5" />
                     </button>
                     <span className="w-16 text-left font-extrabold text-xs text-slate-800">
-                      {formatMoney(Math.round(product.price_piasters * qty))}
+                      {formatMoney(Math.round((product.price_piasters * qty) / 100) * 100)}
                     </span>
                     <button
                       type="button"
@@ -1191,7 +1194,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
               <Percent className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
               <input
                 type="number"
-                step="0.01"
+                step="1"
                 min="0"
                 placeholder={`خصم على الفاتورة (${settings.currencyLabel})`}
                 value={discountInput}
@@ -1256,7 +1259,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 <div className="flex items-center gap-1">
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     placeholder="المدفوع..."
                     value={tenderedInput}
@@ -1291,7 +1294,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <label className="text-[0.65rem] font-bold text-slate-500 block">نقدي</label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     value={splitCashInput}
                     onChange={(e) => setSplitCashInput(e.target.value)}
@@ -1302,7 +1305,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <label className="text-[0.65rem] font-bold text-slate-500 block">بطاقة</label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     value={splitCardInput}
                     onChange={(e) => setSplitCardInput(e.target.value)}
@@ -1313,7 +1316,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                   <label className="text-[0.65rem] font-bold text-slate-500 block">آجل</label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     value={splitCreditInput}
                     onChange={(e) => setSplitCreditInput(e.target.value)}

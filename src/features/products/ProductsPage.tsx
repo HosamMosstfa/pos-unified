@@ -125,19 +125,21 @@ export function ProductsPage() {
     setName(product.name);
     setCategory(product.category);
     setBarcode(product.barcode);
-    setCostInput((product.cost_piasters / 100).toFixed(2));
-    setPriceInput((product.price_piasters / 100).toFixed(2));
+    setCostInput(String(Math.round(product.cost_piasters / 100)));
+    setPriceInput(String(Math.round(product.price_piasters / 100)));
     setMinStockInput(String(product.min_stock));
     setInitialStockInput('0');
     setWholesaleMinQtyInput(product.wholesale_min_qty ? String(product.wholesale_min_qty) : '');
     setWholesalePriceInput(
-      product.wholesale_price_piasters ? (product.wholesale_price_piasters / 100).toFixed(2) : '',
+      product.wholesale_price_piasters
+        ? String(Math.round(product.wholesale_price_piasters / 100))
+        : '',
     );
     setPackName(product.pack_name ?? '');
     setPackBarcode(product.pack_barcode ?? '');
     setPackSizeInput(product.pack_size ? String(product.pack_size) : '');
     setPackPriceInput(
-      product.pack_price_piasters ? (product.pack_price_piasters / 100).toFixed(2) : '',
+      product.pack_price_piasters ? String(Math.round(product.pack_price_piasters / 100)) : '',
     );
     setExpiryDate(product.nearest_expiry_date ?? product.expiry_date ?? '');
     setVatInput(
@@ -571,7 +573,7 @@ export function ProductsPage() {
                   </label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     required
                     value={costInput}
@@ -585,7 +587,7 @@ export function ProductsPage() {
                   </label>
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     required
                     value={priceInput}
@@ -632,7 +634,7 @@ export function ProductsPage() {
                   />
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     placeholder={`سعر الجملة للقطعة (${settings.currencyLabel})`}
                     value={wholesalePriceInput}
@@ -671,7 +673,7 @@ export function ProductsPage() {
                   />
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     min="0"
                     placeholder="سعر الكرتونة"
                     value={packPriceInput}

@@ -1,7 +1,6 @@
 import { db } from '../infrastructure/db/dexie';
 import { calculateVatPiasters } from './taxAndQr';
 
-/** كود قصير ثابت لكل جهاز، علشان أرقام الفواتير ما تتصادمش بين جهازين أوفلاين. */
 export function getDeviceCode(): string {
   const key = 'pos_device_code_v1';
   try {
@@ -17,17 +16,10 @@ export function getDeviceCode(): string {
   }
 }
 
-/** المرجع اللي بيظهر للفاتورة: الرقم المتسلسل لو موجود، وإلا أول حروف من الـ id. */
 export function formatInvoiceRef(sale: { id: string; invoice_no?: string | null }): string {
   return sale.invoice_no ? sale.invoice_no : `#${sale.id.slice(0, 8).toUpperCase()}`;
 }
 
-/**
- * يحجز رقم الفاتورة التالي. لازم يتنادى جوه نفس transaction بتاعة حفظ الفاتورة
- * (ومعاها جدول db.counters) علشان الرقم يتحجز ويتحفظ مع بعض، فمفيش فجوات.
- * الشكل: <كود الجهاز>-<رقم متسلسل 6 خانات> مثل K7QM-000042.
- * كل جهاز له تسلسل خاص به بدون فجوات.
- */
 export async function reserveInvoiceNumber(storeId: string): Promise<string> {
   const id = `${storeId}:invoice`;
   const row = await db.counters.get(id);
@@ -38,10 +30,8 @@ export async function reserveInvoiceNumber(storeId: string): Promise<string> {
 
 export interface TaxLineInput {
   id: string;
-  /** سعر الوحدة بالقروش بعد تسعير الجملة/الكرتونة */
   pricePiasters: number;
   qty: number;
-  /** نسبة ضريبة الصنف. null/undefined = النسبة العامة. 0 = معفي. */
   vatPercent?: number | null;
 }
 
@@ -61,33 +51,32 @@ export interface CartTaxResult {
   discountPiasters: number;
   vatPiasters: number;
   grandTotalPiasters: number;
-  /** تجميع الضريبة حسب النسبة، للعرض على الإيصال */
   byRate: { percent: number; vatPiasters: number }[];
 }
 
-/**
- * حساب الضريبة لكل صنف بنسبته. الخصم بيتوزع على السطور بنسبة قيمة كل سطر
- * (والباقي من القروش على آخر سطر)، وبعدين الضريبة تتحسب على صافي كل سطر.
- */
 export function computeCartTax(
   inputs: TaxLineInput[],
   discountPiasters: number,
   defaultVatPercent: number,
   vatIncludedInPrice: boolean,
 ): CartTaxResult {
-  const grosses = inputs.map((l) => Math.round(l.pricePiasters * l.qty));
+  const grosses = inputs.map((l) => Math.round((l.pricePiasters * l.qty) / 100) * 100);
   const subtotal = grosses.reduce((a, b) => a + b, 0);
-  const discount = Math.min(Math.max(0, Math.round(discountPiasters)), subtotal);
+  const discount = Math.min(Math.max(0, Math.round(discountPiasters / 100) * 100), subtotal);
 
-  const shares: number[] = grosses.map((g) =>
-    subtotal > 0 ? Math.floor((g * discount) / subtotal) : 0,
+  const subtotalUnits = Math.round(subtotal / 100);
+  const discountUnits = Math.round(discount / 100);
+  const grossUnits = grosses.map((g) => Math.round(g / 100));
+
+  const shareUnits: number[] = grossUnits.map((gu) =>
+    subtotalUnits > 0 ? Math.floor((gu * discountUnits) / subtotalUnits) : 0,
   );
-  let remainder = discount - shares.reduce((a, b) => a + b, 0);
-  for (let i = shares.length - 1; i >= 0 && remainder > 0; i--) {
-    const room = grosses[i] - shares[i];
-    const add = Math.min(room, remainder);
-    shares[i] += add;
-    remainder -= add;
+  let remainderUnits = discountUnits - shareUnits.reduce((a, b) => a + b, 0);
+  for (let i = shareUnits.length - 1; i >= 0 && remainderUnits > 0; i--) {
+    const room = grossUnits[i] - shareUnits[i];
+    const add = Math.min(room, remainderUnits);
+    shareUnits[i] += add;
+    remainderUnits -= add;
   }
 
   const rateTotals = new Map<number, number>();
@@ -96,21 +85,25 @@ export function computeCartTax(
   const lines: TaxLineResult[] = inputs.map((l, i) => {
     const percent =
       l.vatPercent === null || l.vatPercent === undefined ? defaultVatPercent : l.vatPercent;
-    const net = grosses[i] - shares[i];
+    const discountShare = shareUnits[i] * 100;
+    const net = grosses[i] - discountShare;
     const calc = calculateVatPiasters(net, percent, vatIncludedInPrice);
-    vatTotal += calc.vatPiasters;
-    grandTotal += calc.grandTotalPiasters;
-    if (calc.vatPiasters > 0) {
-      rateTotals.set(percent, (rateTotals.get(percent) ?? 0) + calc.vatPiasters);
+    const lineVat = Math.round(calc.vatPiasters / 100) * 100;
+    const lineTotal = vatIncludedInPrice ? net : net + lineVat;
+
+    vatTotal += lineVat;
+    grandTotal += lineTotal;
+    if (lineVat > 0) {
+      rateTotals.set(percent, (rateTotals.get(percent) ?? 0) + lineVat);
     }
     return {
       id: l.id,
       grossPiasters: grosses[i],
-      discountShare: shares[i],
+      discountShare,
       netPiasters: net,
       vatPercent: percent,
-      vatPiasters: calc.vatPiasters,
-      totalPiasters: calc.grandTotalPiasters,
+      vatPiasters: lineVat,
+      totalPiasters: lineTotal,
     };
   });
 

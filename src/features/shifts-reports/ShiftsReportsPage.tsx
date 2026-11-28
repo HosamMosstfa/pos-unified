@@ -29,9 +29,8 @@ interface ShiftsReportsPageProps {
   onOpenReturnForSale: (saleId: string) => void;
 }
 
-const DENOMINATIONS = [200, 100, 50, 20, 10, 5, 1, 0.5, 0.25] as const;
+const DENOMINATIONS = [200, 100, 50, 20, 10, 5, 1] as const;
 
-/** فرق العجز/الزيادة (بالقروش) اللي بعده لازم تكتب ملاحظة وتأكد قبل الإغلاق. */
 const VARIANCE_NOTE_THRESHOLD_PIASTERS = 500;
 
 interface ShiftSummary {
@@ -62,7 +61,6 @@ const EMPTY_SUMMARY: ShiftSummary = {
   expenses: 0,
 };
 
-/** ملخص وردية كامل (للوردية المفتوحة وللتقرير Z/X)، شاملاً الدفع المختلط والمرتجعات. */
 async function computeShiftSummary(storeId: string, shiftId: string): Promise<ShiftSummary> {
   const out: ShiftSummary = { ...EMPTY_SUMMARY };
   const shiftSales = await db.sales.where('shift_id').equals(shiftId).toArray();
@@ -88,7 +86,7 @@ async function computeShiftSummary(storeId: string, shiftId: string): Promise<Sh
       .where('sale_id')
       .anyOf(saleIds)
       .each((item) => {
-        out.cogs += Math.round(item.cost_piasters * item.qty);
+        out.cogs += Math.round(((item.cost_piasters ?? 0) * item.qty) / 100) * 100;
       });
   }
 
@@ -141,7 +139,6 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     [storeId],
   );
 
-  // إحصائيات دقيقة للوردية المفتوحة (لحظية)
   const openShiftStats = useLiveQuery(
     async () => (openShift ? computeShiftSummary(storeId, openShift.id) : { ...EMPTY_SUMMARY }),
     [storeId, openShift?.id],
@@ -189,16 +186,12 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     grossShiftSales - openShiftStats.cogs - openShiftStats.cashRefunds - openShiftStats.expenses;
 
   const denomTotalUnits = useMemo(
-    () =>
-      DENOMINATIONS.reduce(
-        (sum, note) => sum + Math.round(note * 100) * Math.max(0, denomCounts[note] ?? 0),
-        0,
-      ) / 100,
+    () => DENOMINATIONS.reduce((sum, note) => sum + note * Math.max(0, denomCounts[note] ?? 0), 0),
     [denomCounts],
   );
 
   const applyDenomTotal = () => {
-    setActualCashInput(denomTotalUnits.toFixed(2));
+    setActualCashInput(String(Math.round(denomTotalUnits)));
     setShowDenomCounter(false);
   };
 
@@ -257,6 +250,8 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     setTimeout(() => window.print(), 150);
   };
 
+  const isBlindForCurrentUser = settings.blindShiftClose && role === 'cashier';
+
   const handleCloseShift = async (e: FormEvent) => {
     e.preventDefault();
     setCloseError(null);
@@ -303,12 +298,9 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     void printShiftReport(closed);
   };
 
-  const isBlindForCurrentUser = settings.blindShiftClose && role === 'cashier';
-
   return (
     <>
       <div className="space-y-5 print:hidden">
-        {/* إدارة الوردية الحالية */}
         <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <h2 className="font-extrabold text-slate-800 flex items-center gap-2 text-base">
@@ -339,7 +331,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
               />
               <input
                 type="number"
-                step="0.01"
+                step="1"
                 min="0"
                 placeholder={`عهدة الدرج الافتتاحية (${settings.currencyLabel})`}
                 value={openingCashInput}
@@ -416,7 +408,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
               >
                 <input
                   type="number"
-                  step="0.01"
+                  step="1"
                   required
                   placeholder={`مصروف من الدرج (${settings.currencyLabel})`}
                   value={expenseAmountInput}
@@ -448,7 +440,6 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                 </button>
               </form>
 
-              {/* حاسبة عدّ فئات العملة */}
               {showDenomCounter && (
                 <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
                   <div className="flex items-center justify-between">
@@ -456,14 +447,14 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                       حاسبة عدّ أوراق النقدية في الدرج
                     </span>
                     <span className="font-extrabold text-emerald-700">
-                      المجموع: {denomTotalUnits.toFixed(2)} {settings.currencyLabel}
+                      المجموع: {denomTotalUnits.toLocaleString('en-US')} {settings.currencyLabel}
                     </span>
                   </div>
-                  <div className="grid grid-cols-3 sm:grid-cols-9 gap-2">
+                  <div className="grid grid-cols-3 sm:grid-cols-7 gap-2">
                     {DENOMINATIONS.map((note) => (
                       <div key={note} className="bg-white p-2 rounded-lg border border-slate-200">
                         <span className="block text-[0.65rem] font-bold text-slate-500 mb-1">
-                          فئة {note === 0.5 ? '½' : note === 0.25 ? '¼' : note}
+                          فئة {note}
                         </span>
                         <input
                           type="number"
@@ -498,7 +489,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                 <div className="sm:col-span-4 flex gap-1.5">
                   <input
                     type="number"
-                    step="0.01"
+                    step="1"
                     required
                     placeholder={`الجرد الفعلي للدرج (${settings.currencyLabel}) *`}
                     value={actualCashInput}
@@ -542,7 +533,6 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
           )}
         </div>
 
-        {/* سجل الفواتير */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
           <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800 flex items-center gap-2">
             <Receipt className="w-4 h-4 text-emerald-600" />
@@ -625,7 +615,6 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
           />
         </div>
 
-        {/* سجل الورديات السابقة */}
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
           <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800 flex items-center gap-2">
             <BarChart3 className="w-4 h-4 text-indigo-600" />
@@ -670,7 +659,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                         </span>
                       </td>
                       <td className="p-3">
-                        {sh.expected_cash_piasters != null
+                        {!isBlindForCurrentUser && sh.expected_cash_piasters != null
                           ? formatMoney(sh.expected_cash_piasters)
                           : '-'}
                       </td>
@@ -681,7 +670,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                       </td>
                       <td
                         className={`p-3 font-extrabold ${
-                          diff === null
+                          isBlindForCurrentUser || diff === null
                             ? 'text-slate-400'
                             : diff === 0
                               ? 'text-emerald-700'
@@ -690,7 +679,9 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                                 : 'text-rose-600'
                         }`}
                       >
-                        {diff === null ? '-' : `${diff > 0 ? '+' : ''}${formatMoney(diff)}`}
+                        {isBlindForCurrentUser || diff === null
+                          ? '-'
+                          : `${diff > 0 ? '+' : ''}${formatMoney(diff)}`}
                       </td>
                       <td className="p-3">
                         <button
@@ -754,7 +745,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
             />
             <ZRow label="مصروفات الدرج" value={formatMoney(zReport.summary.expenses)} />
           </div>
-          {!(settings.blindShiftClose && role === 'cashier') && (
+          {!isBlindForCurrentUser && (
             <div className="border-t border-black mt-2 pt-1 space-y-0.5">
               <ZRow
                 label="عهدة افتتاحية"

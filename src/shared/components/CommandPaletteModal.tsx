@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { useAuth } from '../../features/auth/auth-context';
+import { formatInvoiceRef } from '../../core/invoicing';
 import { useSettings } from '../../features/settings/settings-context';
 import type { ActiveTab } from './AppShell';
 import { formatMoney } from '../../core/money';
@@ -64,7 +65,11 @@ export function CommandPaletteModal({
         db.sales
           .where('store_id')
           .equals(storeId)
-          .filter((s) => s.id.toLowerCase().includes(deferredQuery))
+          .filter(
+            (s) =>
+              s.id.toLowerCase().includes(deferredQuery) ||
+              (s.invoice_no ?? '').toLowerCase().includes(deferredQuery),
+          )
           .limit(5)
           .toArray(),
       ]);
@@ -148,17 +153,19 @@ export function CommandPaletteModal({
                     </button>
                   );
                 })}
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenSettings();
-                }}
-                className="w-full text-right px-3 py-2.5 rounded-xl hover:bg-slate-100 flex items-center gap-2.5 font-bold text-slate-700"
-              >
-                <Settings className="w-4 h-4 text-slate-500" />
-                <span>تخصيص المتجر والإعدادات</span>
-              </button>
+              {permissions.canManageSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenSettings();
+                  }}
+                  className="w-full text-right px-3 py-2.5 rounded-xl hover:bg-slate-100 flex items-center gap-2.5 font-bold text-slate-700"
+                >
+                  <Settings className="w-4 h-4 text-slate-500" />
+                  <span>تخصيص المتجر والإعدادات</span>
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -220,7 +227,7 @@ export function CommandPaletteModal({
                       className="w-full text-right px-3 py-2 rounded-xl hover:bg-rose-50 flex items-center justify-between"
                     >
                       <span className="font-mono font-bold text-slate-800">
-                        #{s.id.slice(0, 8).toUpperCase()}
+                        {formatInvoiceRef(s)}
                       </span>
                       <span className="font-bold text-emerald-700">
                         {formatMoney(s.total_piasters)} {settings.currencyLabel}

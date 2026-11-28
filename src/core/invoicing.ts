@@ -17,6 +17,11 @@ export function getDeviceCode(): string {
   }
 }
 
+/** المرجع اللي بيظهر للفاتورة: الرقم المتسلسل لو موجود، وإلا أول حروف من الـ id. */
+export function formatInvoiceRef(sale: { id: string; invoice_no?: string | null }): string {
+  return sale.invoice_no ? sale.invoice_no : `#${sale.id.slice(0, 8).toUpperCase()}`;
+}
+
 /**
  * يحجز رقم الفاتورة التالي. لازم يتنادى جوه نفس transaction بتاعة حفظ الفاتورة
  * (ومعاها جدول db.counters) علشان الرقم يتحجز ويتحفظ مع بعض، فمفيش فجوات.

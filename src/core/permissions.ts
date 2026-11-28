@@ -6,6 +6,7 @@ export interface RolePermissions {
   canManageStock: boolean;
   canManageCustomers: boolean;
   canViewFullReports: boolean;
+  canManageSettings: boolean;
 }
 
 const ROLE_MATRIX: Record<UserRole, RolePermissions> = {
@@ -15,6 +16,7 @@ const ROLE_MATRIX: Record<UserRole, RolePermissions> = {
     canManageStock: true,
     canManageCustomers: true,
     canViewFullReports: true,
+    canManageSettings: true,
   },
   manager: {
     canViewCostAndPrices: true,
@@ -22,6 +24,7 @@ const ROLE_MATRIX: Record<UserRole, RolePermissions> = {
     canManageStock: true,
     canManageCustomers: true,
     canViewFullReports: true,
+    canManageSettings: true,
   },
   cashier: {
     canViewCostAndPrices: false,
@@ -29,6 +32,7 @@ const ROLE_MATRIX: Record<UserRole, RolePermissions> = {
     canManageStock: false,
     canManageCustomers: true,
     canViewFullReports: false,
+    canManageSettings: false,
   },
 };
 

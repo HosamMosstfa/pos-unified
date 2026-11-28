@@ -37,6 +37,7 @@ import type {
   Product,
 } from '../../core/types';
 import { formatMoney } from '../../core/money';
+import { formatInvoiceRef } from '../../core/invoicing';
 
 interface ReturnsExchangePageProps {
   offlineSimulated: boolean;
@@ -117,6 +118,7 @@ export function ReturnsExchangePage({
         .filter(
           (s) =>
             s.id.toLowerCase().includes(lower) ||
+            (s.invoice_no ?? '').toLowerCase().includes(lower) ||
             (Boolean(s.customer_id) && custSet.has(s.customer_id!)),
         )
         .limit(100)
@@ -657,7 +659,7 @@ export function ReturnsExchangePage({
                   >
                     <div className="flex items-center justify-between">
                       <span className="font-mono font-bold text-xs text-slate-800">
-                        #{s.id.slice(0, 8).toUpperCase()}
+                        {formatInvoiceRef(s)}
                       </span>
                       <span className="font-extrabold text-sm text-emerald-700">
                         {formatMoney(s.total_piasters)} {settings.currencyLabel}
@@ -715,7 +717,7 @@ export function ReturnsExchangePage({
               <div className="pb-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h3 className="font-extrabold text-base text-slate-800">
-                    فاتورة #{activeSale.id.slice(0, 8).toUpperCase()}
+                    فاتورة {formatInvoiceRef(activeSale)}
                   </h3>
                   <p className="text-xs text-slate-500">
                     التاريخ: {new Date(activeSale.client_created_at).toLocaleString('ar-EG')}

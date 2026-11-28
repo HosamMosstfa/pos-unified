@@ -5,7 +5,12 @@ import { SettingsProvider } from './features/settings/SettingsContext';
 import { AppShell, type ActiveTab } from './shared/components/AppShell';
 import { PosPage } from './features/pos/PosPage';
 import { seedInitialArabicData } from './infrastructure/db/dexie';
-import { flushOutbox, pullDeltaFromSupabase } from './infrastructure/sync/outboxService';
+import { LoginScreen } from './features/auth/LoginScreen';
+import {
+  flushOutbox,
+  getClockSkewMs,
+  pullDeltaFromSupabase,
+} from './infrastructure/sync/outboxService';
 
 const ReturnsExchangePage = lazy(() =>
   import('./features/returns/ReturnsExchangePage').then((m) => ({
@@ -49,7 +54,8 @@ function TabLoadingFallback() {
 }
 
 function MainWorkspace() {
-  const { storeId } = useAuth();
+  const { storeId, permissions } = useAuth();
+  const [clockSkewMinutes, setClockSkewMinutes] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('pos');
   const [offlineSimulated, setOfflineSimulated] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -78,6 +84,21 @@ function MainWorkspace() {
       clearInterval(interval);
     };
   }, [storeId, offlineSimulated]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const check = async () => {
+      const skew = await getClockSkewMs();
+      if (cancelled || skew === null) return;
+      setClockSkewMinutes(Math.abs(skew) > 5 * 60_000 ? Math.round(skew / 60_000) : null);
+    };
+    void check();
+    const timer = setInterval(() => void check(), 5 * 60_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     const handleGlobalShortcuts = (e: KeyboardEvent) => {
@@ -123,13 +144,21 @@ function MainWorkspace() {
 
   return (
     <>
+      {clockSkewMinutes !== null && (
+        <div className="bg-rose-600 text-white text-center text-xs font-bold py-1.5 print:hidden">
+          ساعة الجهاز مختلفة عن الوقت الحقيقي بحوالي {Math.abs(clockSkewMinutes)} دقيقة. اضبط
+          التاريخ والوقت قبل البيع.
+        </div>
+      )}
       <AppShell
         activeTab={activeTab}
         setActiveTab={(tab) => handleNavigate(tab)}
         offlineSimulated={offlineSimulated}
         setOfflineSimulated={setOfflineSimulated}
         onOpenCommandPalette={() => setCommandOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          if (permissions.canManageSettings) setSettingsOpen(true);
+        }}
       >
         {activeTab === 'pos' && <PosPage offlineSimulated={offlineSimulated} />}
 
@@ -165,12 +194,14 @@ function MainWorkspace() {
             open={commandOpen}
             onClose={() => setCommandOpen(false)}
             onNavigate={handleNavigate}
-            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenSettings={() => {
+              if (permissions.canManageSettings) setSettingsOpen(true);
+            }}
           />
         </Suspense>
       )}
 
-      {settingsOpen && (
+      {settingsOpen && permissions.canManageSettings && (
         <Suspense fallback={null}>
           <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
         </Suspense>
@@ -179,12 +210,29 @@ function MainWorkspace() {
   );
 }
 
+function AuthGate() {
+  const { isLoading, requiresLogin } = useAuth();
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-sm font-bold text-slate-400">
+        جاري التحميل...
+      </div>
+    );
+  }
+  if (requiresLogin) return <LoginScreen />;
+
+  return (
+    <SettingsProvider>
+      <MainWorkspace />
+    </SettingsProvider>
+  );
+}
+
 export function App() {
   return (
     <AuthProvider>
-      <SettingsProvider>
-        <MainWorkspace />
-      </SettingsProvider>
+      <AuthGate />
     </AuthProvider>
   );
 }

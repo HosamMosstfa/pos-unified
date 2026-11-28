@@ -62,6 +62,7 @@ export function AppShell({
     setRole,
     permissions,
     isAuthenticated,
+    canSwitchRole,
     userEmail,
     signInWithSupabase,
     signOut,
@@ -236,7 +237,7 @@ export function AppShell({
               <ShieldCheck className="w-4 h-4 text-emerald-600" />
               <select
                 value={role}
-                disabled={isAuthenticated}
+                disabled={!canSwitchRole}
                 onChange={(e) => handleRoleSelect(e.target.value as UserRole)}
                 className="bg-transparent font-semibold text-slate-700 focus:outline-none"
               >
@@ -283,14 +284,16 @@ export function AppShell({
               {isOffline ? 'أوفلاين' : 'متصل'}
             </button>
 
-            <button
-              type="button"
-              onClick={onOpenSettings}
-              className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
-              title="تخصيص المتجر والأمان"
-            >
-              <Settings className="w-4 h-4" />
-            </button>
+            {permissions.canManageSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="p-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700"
+                title="تخصيص المتجر والأمان"
+              >
+                <Settings className="w-4 h-4" />
+              </button>
+            )}
 
             {isAuthenticated ? (
               <button

@@ -41,10 +41,44 @@ const DEPENDENTS: Partial<Record<OutboxTable, OutboxTable[]>> = {
   purchase_invoices: ['supplier_ledger'],
 };
 
-/** حقول محلية بس، مش بتتبعت للسيرفر. */
+/** حقول محلية بس، مش بتتبعت للسيرفر. التكلفة في بنود الفاتورة بيحسبها السيرفر. */
 const LOCAL_ONLY_FIELDS: Partial<Record<OutboxTable, string[]>> = {
   sales: ['sync_status'],
+  sale_items: ['cost_piasters'],
 };
+
+/** جداول بتتضاف بس: لو السجل موجود على السيرفر بنتجاهله (ON CONFLICT DO NOTHING). */
+const APPEND_ONLY: ReadonlySet<OutboxTable> = new Set<OutboxTable>([
+  'sales',
+  'sale_items',
+  'payments',
+  'stock_movements',
+  'customer_ledger',
+  'sale_returns',
+  'purchase_invoices',
+  'supplier_ledger',
+  'shift_expenses',
+  'audit_logs',
+]);
+
+/** يبعت مجموعة صفوف لجدول واحد بالطريقة الصح حسب نوعه. */
+async function sendRows(
+  table: OutboxTable,
+  rows: Record<string, unknown>[],
+): Promise<{ message: string } | null> {
+  if (!supabase) return { message: 'Supabase not configured' };
+  if (table === 'products') {
+    const { error } = await supabase.rpc('upsert_products', { p_rows: rows });
+    return error ? { message: error.message } : null;
+  }
+  const { error } = await supabase
+    .from(table)
+    .upsert(
+      rows,
+      APPEND_ONLY.has(table) ? { onConflict: 'id', ignoreDuplicates: true } : { onConflict: 'id' },
+    );
+  return error ? { message: error.message } : null;
+}
 
 /** الـ backoff في الذاكرة: لا نعيد سجل فشل قبل وقته. */
 const nextAttemptAt = new Map<string, number>();
@@ -130,9 +164,9 @@ async function pushTableItems(table: OutboxTable, items: OutboxItem[]): Promise<
   let allOk = true;
   for (let i = 0; i < latest.length; i += FLUSH_CHUNK_SIZE) {
     const chunk = latest.slice(i, i + FLUSH_CHUNK_SIZE);
-    const { error } = await supabase.from(table).upsert(
+    const error = await sendRows(
+      table,
       chunk.map((c) => cleanPayload(table, c.payload)),
-      { onConflict: 'id' },
     );
 
     if (!error) {
@@ -142,14 +176,12 @@ async function pushTableItems(table: OutboxTable, items: OutboxItem[]): Promise<
 
     // الدفعة فشلت: نجرب كل سجل لوحده علشان سجل واحد وحش ما يعطلش الباقي.
     for (const item of chunk) {
-      const single = await supabase
-        .from(table)
-        .upsert([cleanPayload(table, item.payload)], { onConflict: 'id' });
-      if (!single.error) {
+      const singleError = await sendRows(table, [cleanPayload(table, item.payload)]);
+      if (!singleError) {
         await markSuccess(table, [item]);
       } else {
         allOk = false;
-        await markFailure(item, single.error.message);
+        await markFailure(item, singleError.message);
       }
     }
   }
@@ -214,64 +246,114 @@ export async function flushOutbox(offlineSimulated = false): Promise<void> {
 
 // ---------------------------------------------------------------------------
 // السحب (Pull)
+// المؤشر على synced_at (وقت السيرفر) + id، مش على وقت الجهاز.
 // ---------------------------------------------------------------------------
 
 type Row = Record<string, unknown>;
 
 interface PullSpec {
   table: OutboxTable;
-  /** عمود الوقت اللي بنمشي عليه. null = جدول صغير بيتسحب كامل كل مرة. */
-  cursorColumn: string | null;
   /** الجدول المحلي في Dexie */
   local: keyof typeof db;
 }
 
 const PULL_SPECS: PullSpec[] = [
-  { table: 'products', cursorColumn: 'updated_at', local: 'products' },
-  { table: 'customers', cursorColumn: null, local: 'customers' },
-  { table: 'suppliers', cursorColumn: null, local: 'suppliers' },
-  { table: 'shifts', cursorColumn: 'opened_at', local: 'shifts' },
-  { table: 'sales', cursorColumn: 'client_created_at', local: 'sales' },
-  { table: 'sale_returns', cursorColumn: 'created_at', local: 'sale_returns' },
-  { table: 'payments', cursorColumn: 'created_at', local: 'payments' },
-  { table: 'stock_movements', cursorColumn: 'created_at', local: 'stock_movements' },
-  { table: 'customer_ledger', cursorColumn: 'created_at', local: 'customer_ledger' },
-  { table: 'purchase_invoices', cursorColumn: 'created_at', local: 'purchase_invoices' },
-  { table: 'supplier_ledger', cursorColumn: 'created_at', local: 'supplier_ledger' },
-  { table: 'shift_expenses', cursorColumn: 'created_at', local: 'shift_expenses' },
-  { table: 'audit_logs', cursorColumn: 'created_at', local: 'audit_logs' },
+  { table: 'products', local: 'products' },
+  { table: 'customers', local: 'customers' },
+  { table: 'suppliers', local: 'suppliers' },
+  { table: 'shifts', local: 'shifts' },
+  { table: 'sales', local: 'sales' },
+  { table: 'sale_items', local: 'sale_items' },
+  { table: 'sale_returns', local: 'sale_returns' },
+  { table: 'payments', local: 'payments' },
+  { table: 'stock_movements', local: 'stock_movements' },
+  { table: 'customer_ledger', local: 'customer_ledger' },
+  { table: 'purchase_invoices', local: 'purchase_invoices' },
+  { table: 'supplier_ledger', local: 'supplier_ledger' },
+  { table: 'shift_expenses', local: 'shift_expenses' },
+  { table: 'audit_logs', local: 'audit_logs' },
 ];
 
-function cursorKey(storeId: string, table: string): string {
-  return `pos_sync_cursor_v2_${storeId}_${table}`;
+/** أعمدة الأصناف المسموحة للكاشير (من غير التكلفة). */
+const PRODUCT_PUBLIC_COLUMNS =
+  'id,store_id,name,category,barcode,price_piasters,wholesale_price_piasters,wholesale_min_qty,' +
+  'unit_name,pack_name,pack_barcode,pack_size,pack_price_piasters,expiry_date,' +
+  'nearest_expiry_date,min_stock,is_active,vat_percent,updated_at,synced_at';
+
+interface Cursor {
+  syncedAt: string | null;
+  id: string | null;
 }
 
-async function fetchAllPages(
+function cursorKey(storeId: string, table: string): string {
+  return `pos_sync_cursor_v3_${storeId}_${table}`;
+}
+
+function readCursor(key: string): Cursor {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return { syncedAt: null, id: null };
+    const parsed = JSON.parse(raw) as Cursor;
+    return { syncedAt: parsed.syncedAt ?? null, id: parsed.id ?? null };
+  } catch {
+    return { syncedAt: null, id: null };
+  }
+}
+
+const roleCache = new Map<string, string>();
+
+async function getMyRole(storeId: string, userId: string): Promise<string | null> {
+  const cacheKey = `${storeId}:${userId}`;
+  const cached = roleCache.get(cacheKey);
+  if (cached) return cached;
+  if (!supabase) return null;
+  const { data } = await supabase
+    .from('store_members')
+    .select('role')
+    .eq('store_id', storeId)
+    .eq('user_id', userId)
+    .maybeSingle();
+  const role = (data?.role as string | undefined) ?? null;
+  if (role) roleCache.set(cacheKey, role);
+  return role;
+}
+
+/** يسحب صفحة واحدة بعد المؤشر، مرتبة بـ (synced_at, id). */
+async function fetchPage(
   table: OutboxTable,
   storeId: string,
-  column: string | null,
-  cursor: string | null,
+  cursor: Cursor,
+  canReadCost: boolean,
 ): Promise<Row[]> {
   if (!supabase) return [];
-  const rows: Row[] = [];
-  let from = 0;
 
-  for (let page = 0; page < PULL_MAX_PAGES; page++) {
-    let query = supabase.from(table).select('*').eq('store_id', storeId);
-    if (column) {
-      if (cursor) query = query.gte(column, cursor);
-      query = query.order(column, { ascending: true }).order('id', { ascending: true });
-    } else {
-      query = query.order('id', { ascending: true });
-    }
-    const { data, error } = await query.range(from, from + PULL_PAGE_SIZE - 1);
-    if (error) throw new Error(`${table}: ${error.message}`);
-    const batch = (data ?? []) as Row[];
-    rows.push(...batch);
-    if (batch.length < PULL_PAGE_SIZE) break;
-    from += PULL_PAGE_SIZE;
+  if (table === 'products' && canReadCost) {
+    const { data, error } = await supabase.rpc('get_products_with_cost', {
+      p_store_id: storeId,
+      p_since: cursor.syncedAt ?? '-infinity',
+      p_after_id: cursor.id,
+    });
+    if (error) throw new Error(`products: ${error.message}`);
+    return (data ?? []) as Row[];
   }
-  return rows;
+
+  let query = supabase
+    .from(table)
+    .select(table === 'products' ? PRODUCT_PUBLIC_COLUMNS : '*')
+    .eq('store_id', storeId);
+  if (cursor.syncedAt) {
+    query = cursor.id
+      ? query.or(
+          `synced_at.gt.${cursor.syncedAt},and(synced_at.eq.${cursor.syncedAt},id.gt.${cursor.id})`,
+        )
+      : query.gt('synced_at', cursor.syncedAt);
+  }
+  const { data, error } = await query
+    .order('synced_at', { ascending: true })
+    .order('id', { ascending: true })
+    .limit(PULL_PAGE_SIZE);
+  if (error) throw new Error(`${table}: ${error.message}`);
+  return (data ?? []) as unknown as Row[];
 }
 
 export async function pullDeltaFromSupabase(
@@ -287,6 +369,10 @@ export async function pullDeltaFromSupabase(
 
   isPulling = true;
   try {
+    const role = await getMyRole(storeId, session.user.id);
+    if (!role) return;
+    const canReadCost = role === 'owner' || role === 'manager';
+
     // سجلات لسه معلّقة محلياً (تعديل أوفلاين): السحب ما يكتبش فوقها.
     const pendingItems = await db.outbox.toArray();
     const pendingIds = new Map<string, Set<string>>();
@@ -301,51 +387,36 @@ export async function pullDeltaFromSupabase(
     };
 
     const errors: string[] = [];
-    const pulledSaleIds: string[] = [];
 
     for (const spec of PULL_SPECS) {
       try {
         const key = cursorKey(storeId, spec.table);
-        const stored = spec.cursorColumn ? localStorage.getItem(key) : null;
-        const rows = await fetchAllPages(spec.table, storeId, spec.cursorColumn, stored);
-        if (rows.length === 0) continue;
+        let cursor = readCursor(key);
 
-        let toWrite = skipPending(spec.table, rows);
-        if (spec.table === 'sales') {
-          toWrite = toWrite.map((s) => ({ ...s, sync_status: 'synced' }));
-          for (const s of rows) pulledSaleIds.push(String(s.id));
-        }
-        if (toWrite.length) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          await (db[spec.local] as any).bulkPut(toWrite);
-        }
+        for (let page = 0; page < PULL_MAX_PAGES; page++) {
+          const rows = await fetchPage(spec.table, storeId, cursor, canReadCost);
+          if (rows.length === 0) break;
 
-        if (spec.cursorColumn) {
-          // نخزن آخر قيمة اتسحبت فعلاً (مش ساعة الجهاز)، فمفيش حاجة بتتفوّت.
-          const last = rows[rows.length - 1][spec.cursorColumn];
-          if (typeof last === 'string') localStorage.setItem(key, last);
+          let toWrite = skipPending(spec.table, rows);
+          if (spec.table === 'sales') {
+            toWrite = toWrite.map((s) => ({ ...s, sync_status: 'synced' }));
+          }
+          if (toWrite.length) {
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            await (db[spec.local] as any).bulkPut(toWrite);
+          }
+
+          const last = rows[rows.length - 1];
+          const lastSynced = last.synced_at;
+          if (typeof lastSynced !== 'string') break;
+          cursor = { syncedAt: lastSynced, id: String(last.id) };
+          // نخزن آخر قيمة اتسحبت فعلاً من السيرفر (مش ساعة الجهاز)، فمفيش حاجة بتتفوّت.
+          localStorage.setItem(key, JSON.stringify(cursor));
+
+          if (rows.length < PULL_PAGE_SIZE) break;
         }
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
-      }
-    }
-
-    // بنود الفواتير: بس للفواتير اللي اتسحبت، على دفعات.
-    if (supabase && pulledSaleIds.length > 0) {
-      for (let i = 0; i < pulledSaleIds.length; i += 100) {
-        const ids = pulledSaleIds.slice(i, i + 100);
-        const { data, error } = await supabase
-          .from('sale_items')
-          .select('*')
-          .eq('store_id', storeId)
-          .in('sale_id', ids);
-        if (error) {
-          errors.push(`sale_items: ${error.message}`);
-          continue;
-        }
-        const rows = skipPending('sale_items', (data ?? []) as Row[]);
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        if (rows.length) await (db.sale_items as any).bulkPut(rows);
       }
     }
 
@@ -355,4 +426,15 @@ export async function pullDeltaFromSupabase(
   } finally {
     isPulling = false;
   }
+}
+
+/** فرق ساعة الجهاز عن السيرفر بالمللي ثانية (موجب = الجهاز متقدم). null لو مش متاح. */
+export async function getClockSkewMs(): Promise<number | null> {
+  if (!supabase || !navigator.onLine) return null;
+  const started = Date.now();
+  const { data, error } = await supabase.rpc('get_server_time');
+  if (error || typeof data !== 'string') return null;
+  const finished = Date.now();
+  const deviceMid = (started + finished) / 2;
+  return deviceMid - new Date(data).getTime();
 }

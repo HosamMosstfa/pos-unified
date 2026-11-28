@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, type ReactNode } from 'react';
+import { useState, useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { db } from '../../infrastructure/db/dexie';
 import type { StoreSettings } from '../../core/types';
 import {
@@ -40,13 +40,18 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     setSettings(DEFAULT_STORE_SETTINGS);
   }, []);
 
+  const audioCtxRef = useRef<AudioContext | null>(null);
+
   const playBeep = useCallback(() => {
     if (!settings.enableScannerBeep) return;
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      const ctx = new AudioCtx();
+      // سياق صوت واحد يُعاد استخدامه (المتصفح بيحدد عدد السياقات المفتوحة)
+      const ctx = audioCtxRef.current ?? new AudioCtx();
+      audioCtxRef.current = ctx;
+      if (ctx.state === 'suspended') void ctx.resume();
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';

@@ -23,6 +23,7 @@ import { useAuth } from '../auth/auth-context';
 import { useSettings } from '../settings/settings-context';
 import type { Sale, Shift, ShiftExpense } from '../../core/types';
 import { formatMoney, toPiasters } from '../../core/money';
+import { formatInvoiceRef } from '../../core/invoicing';
 
 interface ShiftsReportsPageProps {
   onOpenReturnForSale: (saleId: string) => void;
@@ -564,7 +565,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                 {paginatedSales.items.map((sale) => (
                   <tr key={sale.id} style={{ contentVisibility: 'auto' }}>
                     <td className="p-3 font-mono font-bold text-slate-800">
-                      #{sale.id.slice(0, 8).toUpperCase()}
+                      {formatInvoiceRef(sale)}
                     </td>
                     <td className="p-3 text-slate-500">
                       {new Date(sale.client_created_at).toLocaleString('ar-EG')}

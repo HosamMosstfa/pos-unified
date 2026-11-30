@@ -39,6 +39,12 @@ import {
   recordAuditLog,
 } from '../../core/security';
 import { computeCartTax, reserveInvoiceNumber } from '../../core/invoicing';
+import {
+  getEffectiveAvailableStock,
+  expandCartSubItemMovements,
+  getSubItemCostPiasters,
+  normalizeSubItems,
+} from '../../core/subItemsEngine';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
@@ -65,6 +71,34 @@ function getPackUnitPrice(product: Product, currency: CurrencyCode): number | un
   return product.pack_size && product.pack_size > 0 && product.pack_price_piasters
     ? snapPiasters(product.pack_price_piasters / product.pack_size, currency)
     : undefined;
+}
+
+async function resolveProductStockWithSubItems(storeId: string, product: Product): Promise<number> {
+  const subs = normalizeSubItems(product.sub_items);
+  if (subs.length === 0) {
+    return getSingleProductStock(storeId, product.id);
+  }
+
+  const allProducts = await db.products.where('store_id').equals(storeId).toArray();
+  const productsById = new Map<string, Product>(allProducts.map((p) => [p.id, p]));
+  productsById.set(product.id, product);
+
+  const idsToLoad = new Set<string>([product.id]);
+  const stack = [...subs.map((s) => s.sub_product_id)];
+  while (stack.length > 0) {
+    const id = stack.pop()!;
+    if (idsToLoad.has(id)) continue;
+    idsToLoad.add(id);
+    const child = productsById.get(id);
+    for (const childSub of normalizeSubItems(child?.sub_items)) {
+      if (!idsToLoad.has(childSub.sub_product_id)) {
+        stack.push(childSub.sub_product_id);
+      }
+    }
+  }
+
+  const stockMap = await getStockMapForProductIds(storeId, Array.from(idsToLoad));
+  return getEffectiveAvailableStock(product, stockMap, productsById);
 }
 
 export function PosPage({ offlineSimulated }: PosPageProps) {
@@ -197,11 +231,46 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
   });
 
   const visibleStockMap = useLiveQuery(
-    () =>
-      getStockMapForProductIds(
-        storeId,
-        paginatedCatalog.items.map((p) => p.id),
-      ),
+    async () => {
+      const items = paginatedCatalog.items;
+      if (items.length === 0) return {} as Record<string, number>;
+
+      const hasAnySubItems = items.some((p) => normalizeSubItems(p.sub_items).length > 0);
+      if (!hasAnySubItems) {
+        return getStockMapForProductIds(
+          storeId,
+          items.map((p) => p.id),
+        );
+      }
+
+      const allProducts = await db.products.where('store_id').equals(storeId).toArray();
+      const productsById = new Map<string, Product>(allProducts.map((p) => [p.id, p]));
+      const neededIds = new Set<string>();
+
+      const collectIds = (product: Product, visited: Set<string>) => {
+        if (visited.has(product.id)) return;
+        visited.add(product.id);
+        neededIds.add(product.id);
+        for (const sub of normalizeSubItems(product.sub_items)) {
+          neededIds.add(sub.sub_product_id);
+          const child = productsById.get(sub.sub_product_id);
+          if (child) collectIds(child, visited);
+        }
+      };
+
+      for (const item of items) {
+        collectIds(item, new Set<string>());
+      }
+
+      const rawMap = await getStockMapForProductIds(storeId, Array.from(neededIds));
+      const effectiveMap: Record<string, number> = { ...rawMap };
+      for (const item of items) {
+        if (normalizeSubItems(item.sub_items).length > 0) {
+          effectiveMap[item.id] = getEffectiveAvailableStock(item, rawMap, productsById);
+        }
+      }
+      return effectiveMap;
+    },
     [storeId, paginatedCatalog.items],
     {} as Record<string, number>,
   );
@@ -294,7 +363,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         return;
       }
 
-      const stock = await getSingleProductStock(storeId, product.id);
+      const stock = await resolveProductStockWithSubItems(storeId, product);
       const inCart = cartRef.current.find((i) => i.product.id === product.id)?.qty ?? 0;
       if (stock < inCart + qty) {
         setFeedback({
@@ -403,7 +472,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
       targetItem.unitLabel ? getPackUnitPrice(originalProduct, settings.currencyCode) : undefined,
     );
     if (delta > 0) {
-      const stock = await getSingleProductStock(storeId, productId);
+      const stock = await resolveProductStockWithSubItems(storeId, originalProduct);
       if (stock < nextQty) {
         setFeedback({
           type: 'error',
@@ -550,7 +619,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         if (!isPinConfigured(settings.managerPinHash)) {
           setFeedback({
             type: 'error',
-            text: 'الخصم أكتر من 15% محتاج موافقة المدير، ولسه مفيش PIN مضبوط. المالك يضبطه من الإعدادات.',
+            text: 'الخصم أكثر من 15% يحتاج موافقة المدير، ولم يتم ضبط PIN بعد. المالك يضبطه من الإعدادات.',
           });
           return;
         }
@@ -587,6 +656,14 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         return;
       }
 
+      const allStoreProducts = await db.products.where('store_id').equals(storeId).toArray();
+      const productsById = new Map<string, Product>(allStoreProducts.map((p) => [p.id, p]));
+      for (const item of cart) {
+        if (!productsById.has(item.product.id)) {
+          productsById.set(item.product.id, item.product);
+        }
+      }
+
       const requiredByProduct = new Map<string, { name: string; qty: number }>();
       for (const item of cart) {
         const prev = requiredByProduct.get(item.product.id);
@@ -595,11 +672,26 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
           qty: Number(((prev?.qty ?? 0) + item.qty).toFixed(3)),
         });
       }
+
+      const stockIdsToCheck = new Set<string>(requiredByProduct.keys());
+      for (const item of cart) {
+        for (const sub of normalizeSubItems(item.product.sub_items)) {
+          stockIdsToCheck.add(sub.sub_product_id);
+        }
+      }
+      const checkoutStockMap = await getStockMapForProductIds(storeId, Array.from(stockIdsToCheck));
+
       const shortages: string[] = [];
       for (const [productId, need] of requiredByProduct) {
-        const stock = await getSingleProductStock(storeId, productId);
-        if (stock < need.qty) shortages.push(`${need.name} (متاح ${stock}، مطلوب ${need.qty})`);
+        const prod = productsById.get(productId);
+        const available = prod
+          ? getEffectiveAvailableStock(prod, checkoutStockMap, productsById)
+          : (checkoutStockMap[productId] ?? 0);
+        if (available < need.qty) {
+          shortages.push(`${need.name} (متاح ${available}، مطلوب ${need.qty})`);
+        }
       }
+
       if (shortages.length > 0) {
         const text = `الرصيد لا يكفي: ${shortages.join('، ')}`;
         if (role === 'cashier') {
@@ -632,6 +724,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
 
       const now = new Date().toISOString();
       const saleId = crypto.randomUUID();
+      const saleRef = `#${saleId.slice(0, 6)}`;
 
       const saleRecord: Sale = {
         id: saleId,
@@ -655,20 +748,35 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
         product_name: item.product.name,
         qty: item.qty,
         price_piasters: item.product.price_piasters,
-        cost_piasters: item.product.cost_piasters,
+        cost_piasters:
+          item.product.cost_piasters > 0
+            ? item.product.cost_piasters
+            : getSubItemCostPiasters(item.product, productsById),
         vat_percent: cartTax.lines[idx]?.vatPercent ?? 0,
         vat_piasters: snapPiasters(cartTax.lines[idx]?.vatPiasters ?? 0, settings.currencyCode),
       }));
 
-      const movements: StockMovement[] = cart.map((item) => ({
-        id: crypto.randomUUID(),
-        store_id: storeId,
-        product_id: item.product.id,
-        type: 'sale',
-        qty_delta: -item.qty,
-        note: `فاتورة بيع #${saleId.slice(0, 6)}`,
-        created_at: now,
-      }));
+      const directMovements: StockMovement[] = cart
+        .filter((item) => normalizeSubItems(item.product.sub_items).length === 0)
+        .map((item) => ({
+          id: crypto.randomUUID(),
+          store_id: storeId,
+          product_id: item.product.id,
+          type: 'sale',
+          qty_delta: -item.qty,
+          note: `فاتورة بيع ${saleRef}`,
+          created_at: now,
+        }));
+
+      const subItemMovements = expandCartSubItemMovements({
+        storeId,
+        cartItems: cart,
+        productsById,
+        saleRef,
+        createdAt: now,
+      });
+
+      const movements: StockMovement[] = [...directMovements, ...subItemMovements];
 
       const paymentRecords: Payment[] = [];
       if (paymentMethod === 'cash' || paymentMethod === 'card' || paymentMethod === 'credit') {
@@ -773,7 +881,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 customer_id: selectedCustomerId,
                 type: 'debit',
                 amount_piasters: creditRequired,
-                note: `فاتورة مبيعات آجلة #${saleId.slice(0, 6)}`,
+                note: `فاتورة مبيعات آجلة ${saleRef}`,
                 created_at: now,
               };
               await db.customer_ledger.put(ledgerEntry);
@@ -791,7 +899,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 actorName: userName,
                 action: 'sale_discount',
                 entityId: saleId,
-                details: `خصم بقيمة ${formatMoney(discountPiasters, settings.currencyCode)} ${settings.currencyLabel} على الفاتورة #${saleId.slice(0, 6)}`,
+                details: `خصم بقيمة ${formatMoney(discountPiasters, settings.currencyCode)} ${settings.currencyLabel} على الفاتورة ${saleRef}`,
               });
             }
           },
@@ -1019,6 +1127,7 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                     {paginatedCatalog.items.map((product) => {
                       const stock = visibleStockMap[product.id] ?? 0;
                       const isLow = stock <= product.min_stock;
+                      const subItemsCount = normalizeSubItems(product.sub_items).length;
 
                       return (
                         <div
@@ -1035,10 +1144,16 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                               <span className="text-[0.65rem] px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 truncate max-w-20">
                                 {product.category}
                               </span>
-                              {product.wholesale_min_qty && (
-                                <span className="text-[0.6rem] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold shrink-0">
-                                  جملة {product.wholesale_min_qty}+
+                              {subItemsCount > 0 ? (
+                                <span className="text-[0.6rem] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold shrink-0">
+                                  مركّب ({subItemsCount})
                                 </span>
+                              ) : (
+                                product.wholesale_min_qty && (
+                                  <span className="text-[0.6rem] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold shrink-0">
+                                    جملة {product.wholesale_min_qty}+
+                                  </span>
+                                )
                               )}
                             </div>
                             <p className="font-bold text-xs text-slate-800 line-clamp-2 leading-snug">
@@ -1193,58 +1308,66 @@ export function PosPage({ offlineSimulated }: PosPageProps) {
                 <p>امسح الباركود أو اختر أصنافاً لبدء الفاتورة</p>
               </div>
             ) : (
-              cart.map(({ product, qty, isWholesaleApplied }) => (
-                <div key={product.id} className="py-2.5 flex items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <p className="font-bold text-xs text-slate-800 truncate">{product.name}</p>
-                      {isWholesaleApplied && (
-                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[0.6rem] font-extrabold shrink-0">
-                          جملة
-                        </span>
-                      )}
+              cart.map(({ product, qty, isWholesaleApplied }) => {
+                const subCount = normalizeSubItems(product.sub_items).length;
+                return (
+                  <div key={product.id} className="py-2.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <p className="font-bold text-xs text-slate-800 truncate">{product.name}</p>
+                        {isWholesaleApplied && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[0.6rem] font-extrabold shrink-0">
+                            جملة
+                          </span>
+                        )}
+                        {subCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[0.6rem] font-extrabold shrink-0">
+                            {subCount} مكونات
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[0.7rem] text-slate-400">
+                        {formatMoney(product.price_piasters, settings.currencyCode)} × {qty}
+                      </p>
                     </div>
-                    <p className="text-[0.7rem] text-slate-400">
-                      {formatMoney(product.price_piasters, settings.currencyCode)} × {qty}
-                    </p>
-                  </div>
 
-                  <div className="flex items-center gap-1 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => void updateCartQty(product.id, -1)}
-                      className={`${
-                        settings.touchLargeMode ? 'w-8 h-8' : 'w-7 h-7'
-                      } rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center`}
-                    >
-                      <Minus className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="w-8 text-center font-extrabold text-xs">{qty}</span>
-                    <button
-                      type="button"
-                      onClick={() => void updateCartQty(product.id, 1)}
-                      className={`${
-                        settings.touchLargeMode ? 'w-8 h-8' : 'w-7 h-7'
-                      } rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center`}
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                    <span className="w-16 text-left font-extrabold text-xs text-slate-800">
-                      {formatMoney(
-                        snapPiasters(product.price_piasters * qty, settings.currencyCode),
-                        settings.currencyCode,
-                      )}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void updateCartQty(product.id, -qty)}
-                      className="text-rose-500 hover:text-rose-700 p-1"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => void updateCartQty(product.id, -1)}
+                        className={`${
+                          settings.touchLargeMode ? 'w-8 h-8' : 'w-7 h-7'
+                        } rounded-lg bg-slate-100 hover:bg-slate-200 flex items-center justify-center`}
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="w-8 text-center font-extrabold text-xs">{qty}</span>
+                      <button
+                        type="button"
+                        onClick={() => void updateCartQty(product.id, 1)}
+                        className={`${
+                          settings.touchLargeMode ? 'w-8 h-8' : 'w-7 h-7'
+                        } rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 flex items-center justify-center`}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="w-16 text-left font-extrabold text-xs text-slate-800">
+                        {formatMoney(
+                          snapPiasters(product.price_piasters * qty, settings.currencyCode),
+                          settings.currencyCode,
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void updateCartQty(product.id, -qty)}
+                        className="text-rose-500 hover:text-rose-700 p-1"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 

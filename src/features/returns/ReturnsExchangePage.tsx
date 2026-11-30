@@ -21,6 +21,12 @@ import { getCustomerDebt } from '../../infrastructure/db/aggregators';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
 import { ReturnReceipt80mm } from '../../infrastructure/print/ReturnReceipt80mm';
 import { recordAuditLog } from '../../core/security';
+import {
+  expandCartSubItemMovements,
+  expandReturnSubItemMovements,
+  getSubItemCostPiasters,
+  normalizeSubItems,
+} from '../../core/subItemsEngine';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
@@ -376,15 +382,24 @@ export function ReturnsExchangePage({
       if (currentDebt + netDifferencePiasters > activeSaleCustomer.credit_limit_piasters) {
         setFeedback({
           type: 'error',
-          text: `فرق الاستبدال يتجاوز سقف ائتمان العميل (${formatMoney(activeSaleCustomer.credit_limit_piasters)} ${settings.currencyLabel})`,
+          text: `فرق الاستبدال يتجاوز سقف ائتمان العميل (${formatMoney(activeSaleCustomer.credit_limit_piasters, settings.currencyCode)} ${settings.currencyLabel})`,
         });
         return;
+      }
+    }
+
+    const allStoreProducts = await db.products.where('store_id').equals(storeId).toArray();
+    const productsById = new Map<string, Product>(allStoreProducts.map((p) => [p.id, p]));
+    for (const item of exchangeCart) {
+      if (!productsById.has(item.product.id)) {
+        productsById.set(item.product.id, item.product);
       }
     }
 
     const now = new Date().toISOString();
     const returnId = crypto.randomUUID();
     const exchangeSaleId = operationMode === 'exchange' ? crypto.randomUUID() : null;
+    const origSaleRef = `#${activeSale.id.slice(0, 6)}`;
 
     const returnedItemsPayload: SaleReturnItem[] = selectedLines.map((l) => ({
       product_id: l.product_id,
@@ -410,22 +425,36 @@ export function ReturnsExchangePage({
       note:
         returnNote.trim() ||
         (operationMode === 'exchange'
-          ? `استبدال من فاتورة #${activeSale.id.slice(0, 6)}`
-          : `مرتجع من فاتورة #${activeSale.id.slice(0, 6)}`),
+          ? `استبدال من فاتورة ${origSaleRef}`
+          : `مرتجع من فاتورة ${origSaleRef}`),
       created_at: now,
     };
 
-    const returnMovements: StockMovement[] = selectedLines
-      .filter((l) => l.condition === 'resellable')
+    const directReturnMovements: StockMovement[] = selectedLines
+      .filter((l) => {
+        if (l.condition !== 'resellable') return false;
+        const parent = productsById.get(l.product_id);
+        return normalizeSubItems(parent?.sub_items).length === 0;
+      })
       .map((l) => ({
         id: crypto.randomUUID(),
         store_id: storeId,
         product_id: l.product_id,
         type: 'adjustment',
         qty_delta: l.selectedQty,
-        note: `مرتجع سليم من فاتورة #${activeSale.id.slice(0, 6)}`,
+        note: `مرتجع سليم من فاتورة ${origSaleRef}`,
         created_at: now,
       }));
+
+    const subItemReturnMovements = expandReturnSubItemMovements({
+      storeId,
+      returnedItems: returnedItemsPayload,
+      productsById,
+      saleRef: origSaleRef,
+      createdAt: now,
+    });
+
+    const returnMovements: StockMovement[] = [...directReturnMovements, ...subItemReturnMovements];
 
     let newExchangeSale: Sale | null = null;
     let newExchangeItems: SaleItem[] = [];
@@ -433,6 +462,8 @@ export function ReturnsExchangePage({
     let exchangePayment: Payment | null = null;
 
     if (operationMode === 'exchange' && exchangeSaleId) {
+      const exchangeSaleRef = `#${exchangeSaleId.slice(0, 6)}`;
+
       newExchangeSale = {
         id: exchangeSaleId,
         store_id: storeId,
@@ -454,18 +485,33 @@ export function ReturnsExchangePage({
         product_name: item.product.name,
         qty: item.qty,
         price_piasters: item.product.price_piasters,
-        cost_piasters: item.product.cost_piasters,
+        cost_piasters:
+          item.product.cost_piasters > 0
+            ? item.product.cost_piasters
+            : getSubItemCostPiasters(item.product, productsById),
       }));
 
-      exchangeMovements = exchangeCart.map((item) => ({
-        id: crypto.randomUUID(),
-        store_id: storeId,
-        product_id: item.product.id,
-        type: 'sale',
-        qty_delta: -item.qty,
-        note: `فاتورة استبدال #${exchangeSaleId.slice(0, 6)}`,
-        created_at: now,
-      }));
+      const directExchangeMovements: StockMovement[] = exchangeCart
+        .filter((item) => normalizeSubItems(item.product.sub_items).length === 0)
+        .map((item) => ({
+          id: crypto.randomUUID(),
+          store_id: storeId,
+          product_id: item.product.id,
+          type: 'sale',
+          qty_delta: -item.qty,
+          note: `فاتورة استبدال ${exchangeSaleRef}`,
+          created_at: now,
+        }));
+
+      const subItemExchangeMovements = expandCartSubItemMovements({
+        storeId,
+        cartItems: exchangeCart,
+        productsById,
+        saleRef: exchangeSaleRef,
+        createdAt: now,
+      });
+
+      exchangeMovements = [...directExchangeMovements, ...subItemExchangeMovements];
 
       if (netDifferencePiasters !== 0) {
         exchangePayment = {
@@ -535,7 +581,7 @@ export function ReturnsExchangePage({
                 customer_id: activeSale.customer_id,
                 type: 'credit',
                 amount_piasters: returnTotalPiasters,
-                note: `مرتجع من فاتورة #${activeSale.id.slice(0, 6)}`,
+                note: `مرتجع من فاتورة ${origSaleRef}`,
                 created_at: now,
               };
               await db.customer_ledger.put(creditEntry);
@@ -552,7 +598,7 @@ export function ReturnsExchangePage({
                   customer_id: activeSale.customer_id,
                   type: 'credit',
                   amount_piasters: returnTotalPiasters,
-                  note: `مرتجع استبدال من فاتورة #${activeSale.id.slice(0, 6)}`,
+                  note: `مرتجع استبدال من فاتورة ${origSaleRef}`,
                   created_at: now,
                 };
                 await db.customer_ledger.put(creditEntry);
@@ -618,7 +664,7 @@ export function ReturnsExchangePage({
             actorName: userName,
             action: 'sale_return',
             entityId: returnId,
-            details: `${operationMode === 'exchange' ? 'استبدال' : 'مرتجع'} على فاتورة #${activeSale.id.slice(0, 6)} بقيمة ${formatMoney(returnTotalPiasters)} ${settings.currencyLabel}`,
+            details: `${operationMode === 'exchange' ? 'استبدال' : 'مرتجع'} على فاتورة ${origSaleRef} بقيمة ${formatMoney(returnTotalPiasters, settings.currencyCode)} ${settings.currencyLabel}`,
           });
         },
       );
@@ -713,7 +759,8 @@ export function ReturnsExchangePage({
                         {formatInvoiceRef(s)}
                       </span>
                       <span className="font-extrabold text-sm text-emerald-700">
-                        {formatMoney(s.total_piasters)} {settings.currencyLabel}
+                        {formatMoney(s.total_piasters, settings.currencyCode)}{' '}
+                        {settings.currencyLabel}
                       </span>
                     </div>
                     <div className="flex items-center justify-between mt-1 text-[0.7rem] text-slate-500">
@@ -874,6 +921,7 @@ export function ReturnsExchangePage({
                         <td className="p-3 font-bold text-rose-600">
                           {formatMoney(
                             Math.round(line.price_piasters * discountRatio) * line.selectedQty,
+                            settings.currencyCode,
                           )}{' '}
                           {settings.currencyLabel}
                         </td>
@@ -968,7 +1016,7 @@ export function ReturnsExchangePage({
                         onClick={() => addReplacementItem(p)}
                         className="px-2.5 py-1.5 rounded-lg bg-white hover:bg-indigo-100 border border-indigo-200 text-xs font-semibold text-slate-800"
                       >
-                        + {p.name} ({formatMoney(p.price_piasters)})
+                        + {p.name} ({formatMoney(p.price_piasters, settings.currencyCode)})
                       </button>
                     ))}
                   </div>
@@ -998,7 +1046,7 @@ export function ReturnsExchangePage({
                               <Plus className="w-3 h-3" />
                             </button>
                             <span className="font-bold text-indigo-700 w-20 text-left">
-                              {formatMoney(product.price_piasters * qty)}
+                              {formatMoney(product.price_piasters * qty, settings.currencyCode)}
                             </span>
                             <button
                               type="button"
@@ -1055,7 +1103,8 @@ export function ReturnsExchangePage({
                 <div>
                   <p className="text-xs text-slate-400">إجمالي المرتجع</p>
                   <p className="text-lg font-extrabold text-rose-400">
-                    {formatMoney(returnTotalPiasters)} {settings.currencyLabel}
+                    {formatMoney(returnTotalPiasters, settings.currencyCode)}{' '}
+                    {settings.currencyLabel}
                   </p>
                 </div>
 
@@ -1064,7 +1113,8 @@ export function ReturnsExchangePage({
                     <div>
                       <p className="text-xs text-slate-400">إجمالي البديل</p>
                       <p className="text-lg font-extrabold text-indigo-300">
-                        {formatMoney(exchangeTotalPiasters)} {settings.currencyLabel}
+                        {formatMoney(exchangeTotalPiasters, settings.currencyCode)}{' '}
+                        {settings.currencyLabel}
                       </p>
                     </div>
                     <div>
@@ -1078,7 +1128,8 @@ export function ReturnsExchangePage({
                           netDifferencePiasters >= 0 ? 'text-emerald-400' : 'text-amber-400'
                         }`}
                       >
-                        {formatMoney(Math.abs(netDifferencePiasters))} {settings.currencyLabel}
+                        {formatMoney(Math.abs(netDifferencePiasters), settings.currencyCode)}{' '}
+                        {settings.currencyLabel}
                       </p>
                     </div>
                   </>
@@ -1170,7 +1221,8 @@ export function ReturnsExchangePage({
                         .join('، ')}
                     </td>
                     <td className="p-3 font-bold text-rose-600">
-                      {formatMoney(ret.return_total_piasters)} {settings.currencyLabel}
+                      {formatMoney(ret.return_total_piasters, settings.currencyCode)}{' '}
+                      {settings.currencyLabel}
                     </td>
                     <td className="p-3 text-slate-500">{ret.note}</td>
                   </tr>

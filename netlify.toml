@@ -1,0 +1,39 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+# 1. توجيه جميع المسارات إلى index.html لمنع 404 في SPA وروابط مصادقة Supabase
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# 2. منع التخزين المؤقت لملفات التشغيل والـ Service Worker لضمان وصول التحديثات فوراً
+[[headers]]
+  for = "/index.html"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+[[headers]]
+  for = "/manifest.webmanifest"
+  [headers.values]
+    Cache-Control = "public, max-age=0, must-revalidate"
+
+# 3. تخزين ملفات Vite المجمّعة (Hashed Assets) لأطول فترة لتسريع الفتح
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=31536000, immutable"
+
+# 4. رؤوس حماية أساسية لتطبيق نقطة البيع
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"

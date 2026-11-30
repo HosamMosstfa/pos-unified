@@ -12,12 +12,14 @@ export interface AuthContextValue {
   memberships: StoreMembership[];
   isAuthenticated: boolean;
   isLoading: boolean;
+  isPasswordRecovery: boolean;
   requiresLogin: boolean;
   hasNoStore: boolean;
   canSwitchRole: boolean;
   setRole: (role: UserRole) => void;
   switchStore: (targetStoreId: string) => void;
   refreshMemberships: () => Promise<void>;
+  clearPasswordRecovery: () => void;
   signInWithSupabase: (email: string, password: string) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
 }

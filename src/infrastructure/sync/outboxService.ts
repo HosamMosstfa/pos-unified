@@ -278,7 +278,7 @@ const PULL_SPECS: PullSpec[] = [
 const PRODUCT_PUBLIC_COLUMNS =
   'id,store_id,name,category,barcode,price_piasters,wholesale_price_piasters,wholesale_min_qty,' +
   'unit_name,pack_name,pack_barcode,pack_size,pack_price_piasters,expiry_date,' +
-  'nearest_expiry_date,min_stock,is_active,vat_percent,updated_at,synced_at';
+  'nearest_expiry_date,min_stock,is_active,vat_percent,sub_items,updated_at,synced_at';
 
 interface Cursor {
   syncedAt: string | null;

@@ -9,6 +9,15 @@ export interface StoreMembership {
   parent_store_id?: string | null;
 }
 
+export type SubItemDeductMode = 'per_unit' | 'per_line';
+
+export interface ProductSubItem {
+  sub_product_id: string;
+  qty_per_unit: number;
+  deduct_mode: SubItemDeductMode;
+  restore_on_return?: boolean;
+}
+
 export interface Product {
   id: string;
   store_id: string;
@@ -29,6 +38,7 @@ export interface Product {
   min_stock: number;
   is_active: boolean;
   vat_percent?: number | null;
+  sub_items?: ProductSubItem[];
   updated_at: string;
 }
 

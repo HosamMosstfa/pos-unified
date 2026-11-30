@@ -13,23 +13,28 @@ import {
   EyeOff,
   TrendingUp,
   Printer,
+  Warehouse,
+  Download,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
+import { getStockMapForProductIds } from '../../infrastructure/db/aggregators';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
 import { recordAuditLog } from '../../core/security';
+import { calculateInventoryValuation, exportInventoryCsv } from '../../core/inventoryTools';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
 import { useSettings } from '../settings/settings-context';
-import type { Sale, Shift, ShiftExpense } from '../../core/types';
-import { formatMoney, toPiasters } from '../../core/money';
+import type { Product, Sale, Shift, ShiftExpense } from '../../core/types';
+import { formatMoney, getCurrencyStep, toPiasters } from '../../core/money';
 import { formatInvoiceRef } from '../../core/invoicing';
 
 interface ShiftsReportsPageProps {
   onOpenReturnForSale: (saleId: string) => void;
 }
 
-const DENOMINATIONS = [200, 100, 50, 20, 10, 5, 1] as const;
+const EGP_DENOMINATIONS = [200, 100, 50, 20, 10, 5, 1] as const;
+const SAR_DENOMINATIONS = [500, 200, 100, 50, 10, 5, 1] as const;
 
 const VARIANCE_NOTE_THRESHOLD_PIASTERS = 500;
 
@@ -86,7 +91,7 @@ async function computeShiftSummary(storeId: string, shiftId: string): Promise<Sh
       .where('sale_id')
       .anyOf(saleIds)
       .each((item) => {
-        out.cogs += Math.round(((item.cost_piasters ?? 0) * item.qty) / 100) * 100;
+        out.cogs += Math.round((item.cost_piasters ?? 0) * item.qty);
       });
   }
 
@@ -121,6 +126,9 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
   const { storeId, role, userName, permissions } = useAuth();
   const { settings } = useSettings();
 
+  const moneyStep = getCurrencyStep(settings.currencyCode);
+  const denominations = settings.currencyCode === 'SAR' ? SAR_DENOMINATIONS : EGP_DENOMINATIONS;
+
   const [cashierName, setCashierName] = useState('');
   const [openingCashInput, setOpeningCashInput] = useState('0');
   const [actualCashInput, setActualCashInput] = useState('');
@@ -134,6 +142,14 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
   const [expenseCategory, setExpenseCategory] = useState('مصروفات تشغيل');
   const [expenseNote, setExpenseNote] = useState('');
 
+  const [{ todayIso, soonCutoffIso }] = useState(() => {
+    const now = Date.now();
+    return {
+      todayIso: new Date(now).toISOString().slice(0, 10),
+      soonCutoffIso: new Date(now + 30 * 86_400_000).toISOString().slice(0, 10),
+    };
+  });
+
   const openShift = useLiveQuery(
     () => db.shifts.where({ store_id: storeId, status: 'open' }).first(),
     [storeId],
@@ -143,6 +159,25 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     async () => (openShift ? computeShiftSummary(storeId, openShift.id) : { ...EMPTY_SUMMARY }),
     [storeId, openShift?.id],
     EMPTY_SUMMARY,
+  );
+
+  const inventoryReport = useLiveQuery(
+    async () => {
+      if (!permissions.canViewFullReports) return null;
+      const products = await db.products.where('store_id').equals(storeId).toArray();
+      const stockMap = await getStockMapForProductIds(
+        storeId,
+        products.map((p) => p.id),
+      );
+      const summary = calculateInventoryValuation(products, stockMap, todayIso, soonCutoffIso);
+      return { products, stockMap, summary };
+    },
+    [storeId, permissions.canViewFullReports, todayIso, soonCutoffIso],
+    null as {
+      products: Product[];
+      stockMap: Record<string, number>;
+      summary: ReturnType<typeof calculateInventoryValuation>;
+    } | null,
   );
 
   const paginatedSales = usePaginatedDexie<Sale>({
@@ -186,8 +221,8 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     grossShiftSales - openShiftStats.cogs - openShiftStats.cashRefunds - openShiftStats.expenses;
 
   const denomTotalUnits = useMemo(
-    () => DENOMINATIONS.reduce((sum, note) => sum + note * Math.max(0, denomCounts[note] ?? 0), 0),
-    [denomCounts],
+    () => denominations.reduce((sum, note) => sum + note * Math.max(0, denomCounts[note] ?? 0), 0),
+    [denominations, denomCounts],
   );
 
   const applyDenomTotal = () => {
@@ -204,7 +239,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
       store_id: storeId,
       opened_by_name: cashierName.trim() || userName || 'كاشير الوردية',
       status: 'open',
-      opening_cash_piasters: Math.max(0, toPiasters(openingCashInput || 0)),
+      opening_cash_piasters: Math.max(0, toPiasters(openingCashInput || 0, settings.currencyCode)),
       actual_cash_piasters: null,
       opened_at: new Date().toISOString(),
       closed_at: null,
@@ -220,7 +255,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
   const handleAddExpense = async (e: FormEvent) => {
     e.preventDefault();
     if (!openShift) return;
-    const amount = toPiasters(expenseAmountInput);
+    const amount = toPiasters(expenseAmountInput, settings.currencyCode);
     if (amount <= 0) return;
 
     const expense: ShiftExpense = {
@@ -257,16 +292,16 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
     setCloseError(null);
     if (!openShift) return;
 
-    const actualCash = Math.max(0, toPiasters(actualCashInput || 0));
+    const actualCash = Math.max(0, toPiasters(actualCashInput || 0, settings.currencyCode));
     const variance = actualCash - expectedDrawerCash;
 
     if (Math.abs(variance) > VARIANCE_NOTE_THRESHOLD_PIASTERS && !closingNotes.trim()) {
-      setCloseError('فيه فرق في الدرج. اكتب سبب الفرق في الملاحظات قبل الإغلاق.');
+      setCloseError('يوجد فرق في الدرج. اكتب سبب الفرق في الملاحظات قبل الإغلاق.');
       return;
     }
     const confirmText = isBlindForCurrentUser
       ? 'تأكيد إغلاق الوردية بالمبلغ المُدخل؟ لا يمكن التراجع.'
-      : `الفعلي: ${formatMoney(actualCash)} | المتوقع: ${formatMoney(expectedDrawerCash)} | الفارق: ${variance >= 0 ? '+' : ''}${formatMoney(variance)}\nتأكيد إغلاق الوردية؟ لا يمكن التراجع.`;
+      : `الفعلي: ${formatMoney(actualCash, settings.currencyCode)} | المتوقع: ${formatMoney(expectedDrawerCash, settings.currencyCode)} | الفارق: ${variance >= 0 ? '+' : ''}${formatMoney(variance, settings.currencyCode)}\nتأكيد إغلاق الوردية؟ لا يمكن التراجع.`;
     if (!window.confirm(confirmText)) return;
 
     const closed: Shift = {
@@ -287,7 +322,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
         actorName: userName,
         action: settings.blindShiftClose ? 'shift_blind_close' : 'shift_close',
         entityId: closed.id,
-        details: `إغلاق وردية (${closed.opened_by_name}) — الفعلي: ${formatMoney(actualCash)} | الفارق: ${variance >= 0 ? '+' : ''}${formatMoney(variance)}`,
+        details: `إغلاق وردية (${closed.opened_by_name}) — الفعلي: ${formatMoney(actualCash, settings.currencyCode)} | الفارق: ${variance >= 0 ? '+' : ''}${formatMoney(variance, settings.currencyCode)}`,
       });
     });
 
@@ -331,7 +366,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
               />
               <input
                 type="number"
-                step="1"
+                step={moneyStep}
                 min="0"
                 placeholder={`عهدة الدرج الافتتاحية (${settings.currencyLabel})`}
                 value={openingCashInput}
@@ -361,31 +396,39 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                   <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
                     <span className="text-[0.7rem] text-slate-500">العهدة الافتتاحية</span>
                     <p className="font-extrabold text-sm text-slate-800 mt-0.5">
-                      {formatMoney(openShift.opening_cash_piasters)}
+                      {formatMoney(openShift.opening_cash_piasters, settings.currencyCode)}
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
                     <span className="text-[0.7rem] text-emerald-700">مبيعات نقدية</span>
                     <p className="font-extrabold text-sm text-emerald-800 mt-0.5">
-                      +{formatMoney(openShiftStats.cashSales)}
+                      +{formatMoney(openShiftStats.cashSales, settings.currencyCode)}
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200">
                     <span className="text-[0.7rem] text-indigo-700">بطاقة / آجل</span>
                     <p className="font-extrabold text-sm text-indigo-800 mt-0.5">
-                      {formatMoney(openShiftStats.cardSales + openShiftStats.creditSales)}
+                      {formatMoney(
+                        openShiftStats.cardSales + openShiftStats.creditSales,
+                        settings.currencyCode,
+                      )}
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
                     <span className="text-[0.7rem] text-rose-700">مرتجعات ومصروفات</span>
                     <p className="font-extrabold text-sm text-rose-800 mt-0.5">
-                      -{formatMoney(openShiftStats.cashRefunds + openShiftStats.expenses)}
+                      -
+                      {formatMoney(
+                        openShiftStats.cashRefunds + openShiftStats.expenses,
+                        settings.currencyCode,
+                      )}
                     </p>
                   </div>
                   <div className="p-3 rounded-xl bg-slate-900 text-white">
                     <span className="text-[0.7rem] text-slate-300">المتوقع في الدرج</span>
                     <p className="font-extrabold text-sm text-emerald-400 mt-0.5">
-                      {formatMoney(expectedDrawerCash)} {settings.currencyLabel}
+                      {formatMoney(expectedDrawerCash, settings.currencyCode)}{' '}
+                      {settings.currencyLabel}
                     </p>
                   </div>
                   {permissions.canViewFullReports && (
@@ -395,7 +438,8 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                         صافي ربح الوردية
                       </span>
                       <p className="font-extrabold text-sm text-white mt-0.5">
-                        {formatMoney(netShiftProfit)} {settings.currencyLabel}
+                        {formatMoney(netShiftProfit, settings.currencyCode)}{' '}
+                        {settings.currencyLabel}
                       </p>
                     </div>
                   )}
@@ -408,7 +452,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
               >
                 <input
                   type="number"
-                  step="1"
+                  step={moneyStep}
                   required
                   placeholder={`مصروف من الدرج (${settings.currencyLabel})`}
                   value={expenseAmountInput}
@@ -451,7 +495,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                     </span>
                   </div>
                   <div className="grid grid-cols-3 sm:grid-cols-7 gap-2">
-                    {DENOMINATIONS.map((note) => (
+                    {denominations.map((note) => (
                       <div key={note} className="bg-white p-2 rounded-lg border border-slate-200">
                         <span className="block text-[0.65rem] font-bold text-slate-500 mb-1">
                           فئة {note}
@@ -477,7 +521,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                     onClick={applyDenomTotal}
                     className="px-4 py-1.5 rounded-lg bg-emerald-600 text-white font-bold"
                   >
-                    اعتماد المجموع في خانه الجرد الفعلي
+                    اعتماد المجموع في خانة الجرد الفعلي
                   </button>
                 </div>
               )}
@@ -489,7 +533,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                 <div className="sm:col-span-4 flex gap-1.5">
                   <input
                     type="number"
-                    step="1"
+                    step={moneyStep}
                     required
                     placeholder={`الجرد الفعلي للدرج (${settings.currencyLabel}) *`}
                     value={actualCashInput}
@@ -532,6 +576,70 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
             </div>
           )}
         </div>
+
+        {permissions.canViewFullReports && inventoryReport && (
+          <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+              <div className="flex items-center gap-2">
+                <Warehouse className="w-4 h-4 text-emerald-600" />
+                <h3 className="font-extrabold text-slate-800 text-sm">
+                  ملخص تقييم المخزون وحالة الصلاحية
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  exportInventoryCsv({
+                    products: inventoryReport.products,
+                    stockMap: inventoryReport.stockMap,
+                    currencyCode: settings.currencyCode,
+                  })
+                }
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                تصدير تقييم المخزون CSV
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <span className="text-[0.7rem] text-slate-500">قيمة المخزون بالتكلفة</span>
+                <p className="font-extrabold text-sm text-slate-800 mt-0.5">
+                  {formatMoney(
+                    inventoryReport.summary.totalCostValuePiasters,
+                    settings.currencyCode,
+                  )}{' '}
+                  {settings.currencyLabel}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
+                <span className="text-[0.7rem] text-emerald-700">القيمة البيعية المتوقعة</span>
+                <p className="font-extrabold text-sm text-emerald-800 mt-0.5">
+                  {formatMoney(
+                    inventoryReport.summary.totalRetailValuePiasters,
+                    settings.currencyCode,
+                  )}{' '}
+                  {settings.currencyLabel}
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-amber-50 border border-amber-200">
+                <span className="text-[0.7rem] text-amber-800">نواقص ونفاد</span>
+                <p className="font-extrabold text-sm text-amber-900 mt-0.5">
+                  {inventoryReport.summary.outOfStockCount} نفد /{' '}
+                  {inventoryReport.summary.lowStockCount} منخفض
+                </p>
+              </div>
+              <div className="p-3 rounded-xl bg-rose-50 border border-rose-200">
+                <span className="text-[0.7rem] text-rose-700">تنبيهات الصلاحية</span>
+                <p className="font-extrabold text-sm text-rose-800 mt-0.5">
+                  {inventoryReport.summary.expiredCount} منتهي /{' '}
+                  {inventoryReport.summary.expiringSoonCount} قريب
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
           <div className="p-4 border-b border-slate-100 font-bold text-sm text-slate-800 flex items-center gap-2">
@@ -578,7 +686,8 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                       </span>
                     </td>
                     <td className="p-3 font-extrabold text-slate-800">
-                      {formatMoney(sale.total_piasters)} {settings.currencyLabel}
+                      {formatMoney(sale.total_piasters, settings.currencyCode)}{' '}
+                      {settings.currencyLabel}
                     </td>
                     <td className="p-3">
                       <span
@@ -660,12 +769,12 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                       </td>
                       <td className="p-3">
                         {!isBlindForCurrentUser && sh.expected_cash_piasters != null
-                          ? formatMoney(sh.expected_cash_piasters)
+                          ? formatMoney(sh.expected_cash_piasters, settings.currencyCode)
                           : '-'}
                       </td>
                       <td className="p-3 font-bold">
                         {sh.actual_cash_piasters != null
-                          ? formatMoney(sh.actual_cash_piasters)
+                          ? formatMoney(sh.actual_cash_piasters, settings.currencyCode)
                           : '-'}
                       </td>
                       <td
@@ -681,7 +790,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                       >
                         {isBlindForCurrentUser || diff === null
                           ? '-'
-                          : `${diff > 0 ? '+' : ''}${formatMoney(diff)}`}
+                          : `${diff > 0 ? '+' : ''}${formatMoney(diff, settings.currencyCode)}`}
                       </td>
                       <td className="p-3">
                         <button
@@ -733,23 +842,41 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
           </div>
           <div className="border-t border-black pt-1 space-y-0.5">
             <ZRow label="عدد الفواتير" value={String(zReport.summary.salesCount)} />
-            <ZRow label="إجمالي المبيعات" value={formatMoney(zReport.summary.grossSales)} />
-            <ZRow label="الخصومات" value={formatMoney(zReport.summary.discounts)} />
-            <ZRow label="الضريبة" value={formatMoney(zReport.summary.vat)} />
-            <ZRow label="نقدي" value={formatMoney(zReport.summary.cashSales)} />
-            <ZRow label="بطاقة" value={formatMoney(zReport.summary.cardSales)} />
-            <ZRow label="آجل" value={formatMoney(zReport.summary.creditSales)} />
+            <ZRow
+              label="إجمالي المبيعات"
+              value={formatMoney(zReport.summary.grossSales, settings.currencyCode)}
+            />
+            <ZRow
+              label="الخصومات"
+              value={formatMoney(zReport.summary.discounts, settings.currencyCode)}
+            />
+            <ZRow label="الضريبة" value={formatMoney(zReport.summary.vat, settings.currencyCode)} />
+            <ZRow
+              label="نقدي"
+              value={formatMoney(zReport.summary.cashSales, settings.currencyCode)}
+            />
+            <ZRow
+              label="بطاقة"
+              value={formatMoney(zReport.summary.cardSales, settings.currencyCode)}
+            />
+            <ZRow
+              label="آجل"
+              value={formatMoney(zReport.summary.creditSales, settings.currencyCode)}
+            />
             <ZRow
               label={`مرتجعات نقدية (${zReport.summary.returnsCount})`}
-              value={formatMoney(zReport.summary.cashRefunds)}
+              value={formatMoney(zReport.summary.cashRefunds, settings.currencyCode)}
             />
-            <ZRow label="مصروفات الدرج" value={formatMoney(zReport.summary.expenses)} />
+            <ZRow
+              label="مصروفات الدرج"
+              value={formatMoney(zReport.summary.expenses, settings.currencyCode)}
+            />
           </div>
           {!isBlindForCurrentUser && (
             <div className="border-t border-black mt-2 pt-1 space-y-0.5">
               <ZRow
                 label="عهدة افتتاحية"
-                value={formatMoney(zReport.shift.opening_cash_piasters)}
+                value={formatMoney(zReport.shift.opening_cash_piasters, settings.currencyCode)}
               />
               <ZRow
                 label="المتوقع في الدرج"
@@ -759,13 +886,14 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                       zReport.summary.cashSales -
                       zReport.summary.cashRefunds -
                       zReport.summary.expenses,
+                  settings.currencyCode,
                 )}
               />
               {zReport.shift.actual_cash_piasters != null && (
                 <>
                   <ZRow
                     label="الفعلي (الجرد)"
-                    value={formatMoney(zReport.shift.actual_cash_piasters)}
+                    value={formatMoney(zReport.shift.actual_cash_piasters, settings.currencyCode)}
                   />
                   <ZRow
                     label="الفارق"
@@ -776,6 +904,7 @@ export function ShiftsReportsPage({ onOpenReturnForSale }: ShiftsReportsPageProp
                             zReport.summary.cashSales -
                             zReport.summary.cashRefunds -
                             zReport.summary.expenses),
+                      settings.currencyCode,
                     )}
                   />
                 </>

@@ -6,6 +6,7 @@ import { AppShell, type ActiveTab } from './shared/components/AppShell';
 import { PosPage } from './features/pos/PosPage';
 import { seedInitialArabicData } from './infrastructure/db/dexie';
 import { LoginScreen } from './features/auth/LoginScreen';
+import { StoreOnboarding } from './features/auth/StoreOnboarding';
 import {
   flushOutbox,
   getClockSkewMs,
@@ -54,7 +55,7 @@ function TabLoadingFallback() {
 }
 
 function MainWorkspace() {
-  const { storeId, permissions } = useAuth();
+  const { storeId, role, permissions } = useAuth();
   const [clockSkewMinutes, setClockSkewMinutes] = useState<number | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('pos');
   const [offlineSimulated, setOfflineSimulated] = useState(false);
@@ -62,6 +63,8 @@ function MainWorkspace() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [preselectedCustomerId, setPreselectedCustomerId] = useState<string | null>(null);
   const [preselectedSaleId, setPreselectedSaleId] = useState<string | null>(null);
+
+  const canAccessSettings = role === 'owner' || permissions.canManageSettings;
 
   useEffect(() => {
     void seedInitialArabicData(storeId);
@@ -142,6 +145,12 @@ function MainWorkspace() {
     setActiveTab(tab);
   };
 
+  const handleOpenSettings = () => {
+    if (canAccessSettings) {
+      setSettingsOpen(true);
+    }
+  };
+
   return (
     <>
       {clockSkewMinutes !== null && (
@@ -156,9 +165,7 @@ function MainWorkspace() {
         offlineSimulated={offlineSimulated}
         setOfflineSimulated={setOfflineSimulated}
         onOpenCommandPalette={() => setCommandOpen(true)}
-        onOpenSettings={() => {
-          if (permissions.canManageSettings) setSettingsOpen(true);
-        }}
+        onOpenSettings={handleOpenSettings}
       >
         {activeTab === 'pos' && <PosPage offlineSimulated={offlineSimulated} />}
 
@@ -194,14 +201,12 @@ function MainWorkspace() {
             open={commandOpen}
             onClose={() => setCommandOpen(false)}
             onNavigate={handleNavigate}
-            onOpenSettings={() => {
-              if (permissions.canManageSettings) setSettingsOpen(true);
-            }}
+            onOpenSettings={handleOpenSettings}
           />
         </Suspense>
       )}
 
-      {settingsOpen && permissions.canManageSettings && (
+      {settingsOpen && canAccessSettings && (
         <Suspense fallback={null}>
           <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
         </Suspense>
@@ -211,7 +216,7 @@ function MainWorkspace() {
 }
 
 function AuthGate() {
-  const { isLoading, requiresLogin } = useAuth();
+  const { isLoading, requiresLogin, isPasswordRecovery, hasNoStore, memberships } = useAuth();
 
   if (isLoading) {
     return (
@@ -220,7 +225,14 @@ function AuthGate() {
       </div>
     );
   }
-  if (requiresLogin) return <LoginScreen />;
+
+  if (requiresLogin || isPasswordRecovery) {
+    return <LoginScreen />;
+  }
+
+  if (hasNoStore && memberships.length === 0) {
+    return <StoreOnboarding />;
+  }
 
   return (
     <SettingsProvider>

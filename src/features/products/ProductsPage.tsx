@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useState, useMemo, type FormEvent } from 'react';
 import Dexie from 'dexie';
 import { useLiveQuery } from 'dexie-react-hooks';
 import {
@@ -13,17 +13,25 @@ import {
   Layers,
   CalendarClock,
   Download,
+  Boxes,
+  Trash2,
 } from 'lucide-react';
 import { db } from '../../infrastructure/db/dexie';
 import { getStockMapForProductIds } from '../../infrastructure/db/aggregators';
 import { enqueueOutbox, flushOutbox } from '../../infrastructure/sync/outboxService';
 import { recordAuditLog } from '../../core/security';
 import { downloadCsvFile } from '../../core/exportCsv';
+import {
+  getEffectiveAvailableStock,
+  getSubItemCostPiasters,
+  normalizeSubItems,
+  wouldCreateSubItemCycle,
+} from '../../core/subItemsEngine';
 import { usePaginatedDexie } from '../../shared/hooks/usePaginatedQuery';
 import { PaginationBar } from '../../shared/components/PaginationBar';
 import { useAuth } from '../auth/auth-context';
 import { useSettings } from '../settings/settings-context';
-import type { Product, StockMovement } from '../../core/types';
+import type { Product, ProductSubItem, StockMovement, SubItemDeductMode } from '../../core/types';
 import { formatMoney, getCurrencyStep, toPiasters } from '../../core/money';
 
 function formatEditableInput(piasters: number): string {
@@ -59,6 +67,12 @@ export function ProductsPage() {
   const [expiryDate, setExpiryDate] = useState('');
   const [vatInput, setVatInput] = useState('');
 
+  const [subItems, setSubItems] = useState<ProductSubItem[]>([]);
+  const [selectedSubProductId, setSelectedSubProductId] = useState('');
+  const [subQtyInput, setSubQtyInput] = useState('1');
+  const [subDeductMode, setSubDeductMode] = useState<SubItemDeductMode>('per_unit');
+  const [subRestoreOnReturn, setSubRestoreOnReturn] = useState(true);
+
   const [modalError, setModalError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -69,6 +83,17 @@ export function ProductsPage() {
       thirtyDaysLaterIso: new Date(now + 30 * 86400000).toISOString().slice(0, 10),
     };
   });
+
+  const allStoreProducts = useLiveQuery(
+    () => db.products.where('store_id').equals(storeId).toArray(),
+    [storeId],
+    [] as Product[],
+  );
+
+  const productsById = useMemo(
+    () => new Map<string, Product>(allStoreProducts.map((p) => [p.id, p])),
+    [allStoreProducts],
+  );
 
   const paginatedProducts = usePaginatedDexie<Product>({
     pageSize: 20,
@@ -99,14 +124,69 @@ export function ProductsPage() {
   });
 
   const pageStockMap = useLiveQuery(
-    () =>
-      getStockMapForProductIds(
-        storeId,
-        paginatedProducts.items.map((p) => p.id),
-      ),
-    [storeId, paginatedProducts.items],
+    async () => {
+      const items = paginatedProducts.items;
+      if (items.length === 0) return {} as Record<string, number>;
+
+      const neededIds = new Set<string>();
+      const collectIds = (product: Product, visited: Set<string>) => {
+        if (visited.has(product.id)) return;
+        visited.add(product.id);
+        neededIds.add(product.id);
+        for (const sub of normalizeSubItems(product.sub_items)) {
+          neededIds.add(sub.sub_product_id);
+          const child = productsById.get(sub.sub_product_id);
+          if (child) collectIds(child, visited);
+        }
+      };
+
+      for (const item of items) {
+        collectIds(item, new Set<string>());
+      }
+
+      const rawMap = await getStockMapForProductIds(storeId, Array.from(neededIds));
+      const effectiveMap: Record<string, number> = { ...rawMap };
+      for (const item of items) {
+        if (normalizeSubItems(item.sub_items).length > 0) {
+          effectiveMap[item.id] = getEffectiveAvailableStock(item, rawMap, productsById);
+        }
+      }
+      return effectiveMap;
+    },
+    [storeId, paginatedProducts.items, productsById],
     {} as Record<string, number>,
   );
+
+  const availableSubProducts = useMemo(() => {
+    const parentId = editingProduct?.id ?? '';
+    return allStoreProducts
+      .filter(
+        (p) =>
+          p.is_active !== false &&
+          p.id !== parentId &&
+          !wouldCreateSubItemCycle(parentId, p.id, productsById),
+      )
+      .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  }, [allStoreProducts, editingProduct?.id, productsById]);
+
+  const calculatedSubCostPiasters = useMemo(() => {
+    if (subItems.length === 0) return 0;
+    let total = 0;
+    for (const sub of subItems) {
+      const child = productsById.get(sub.sub_product_id);
+      if (child && sub.qty_per_unit > 0) {
+        total += Math.round(child.cost_piasters * sub.qty_per_unit);
+      }
+    }
+    return total;
+  }, [subItems, productsById]);
+
+  const resetSubItemInputs = () => {
+    setSelectedSubProductId('');
+    setSubQtyInput('1');
+    setSubDeductMode('per_unit');
+    setSubRestoreOnReturn(true);
+  };
 
   const openAddModal = () => {
     setEditingProduct(null);
@@ -126,6 +206,8 @@ export function ProductsPage() {
     setPackPriceInput('');
     setExpiryDate('');
     setVatInput('');
+    setSubItems([]);
+    resetSubItemInputs();
     setModalOpen(true);
   };
 
@@ -155,7 +237,50 @@ export function ProductsPage() {
         ? ''
         : String(product.vat_percent),
     );
+    setSubItems(normalizeSubItems(product.sub_items));
+    resetSubItemInputs();
     setModalOpen(true);
+  };
+
+  const handleAddSubItem = () => {
+    setModalError(null);
+    if (!selectedSubProductId) return;
+    const qty = Number(subQtyInput);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      setModalError('كمية المكون الفرعي يجب أن تكون أكبر من صفر');
+      return;
+    }
+    if (wouldCreateSubItemCycle(editingProduct?.id ?? '', selectedSubProductId, productsById)) {
+      setModalError('لا يمكن إضافة هذا الصنف كمكون فرعي لتجنب التداخل الدائري');
+      return;
+    }
+
+    const nextList = normalizeSubItems([
+      ...subItems,
+      {
+        sub_product_id: selectedSubProductId,
+        qty_per_unit: qty,
+        deduct_mode: subDeductMode,
+        restore_on_return: subRestoreOnReturn,
+      },
+    ]);
+    setSubItems(nextList);
+
+    const nextCost = nextList.reduce((sum, rule) => {
+      const child = productsById.get(rule.sub_product_id);
+      return sum + (child ? Math.round(child.cost_piasters * rule.qty_per_unit) : 0);
+    }, 0);
+    if ((!costInput || Number(costInput) === 0) && nextCost > 0) {
+      setCostInput(formatEditableInput(nextCost));
+    }
+
+    resetSubItemInputs();
+  };
+
+  const handleRemoveSubItem = (subProductId: string, mode: SubItemDeductMode) => {
+    setSubItems((prev) =>
+      prev.filter((s) => !(s.sub_product_id === subProductId && s.deduct_mode === mode)),
+    );
   };
 
   const handleSaveProduct = async (e: FormEvent) => {
@@ -191,8 +316,20 @@ export function ProductsPage() {
       return;
     }
 
+    const normalizedSubItems = normalizeSubItems(subItems);
+    for (const rule of normalizedSubItems) {
+      if (wouldCreateSubItemCycle(editingProduct?.id ?? '', rule.sub_product_id, productsById)) {
+        setModalError('تم اكتشاف تداخل دائري في المكونات الفرعية');
+        return;
+      }
+    }
+
     const now = new Date().toISOString();
-    const costPiasters = Math.max(0, toPiasters(costInput || 0, settings.currencyCode));
+    const rawCostPiasters = Math.max(0, toPiasters(costInput || 0, settings.currencyCode));
+    const costPiasters =
+      normalizedSubItems.length > 0 && rawCostPiasters === 0
+        ? calculatedSubCostPiasters
+        : rawCostPiasters;
     const pricePiasters = Math.max(0, toPiasters(priceInput || 0, settings.currencyCode));
     const minStock = Math.max(0, parseInt(minStockInput || '0', 10));
 
@@ -218,6 +355,7 @@ export function ProductsPage() {
       expiry_date: cleanExpiry,
       nearest_expiry_date: cleanExpiry,
       vat_percent: parsedVat,
+      sub_items: normalizedSubItems,
     };
 
     if (editingProduct) {
@@ -265,7 +403,8 @@ export function ProductsPage() {
         ...extraFields,
       };
 
-      const initialQty = Math.max(0, parseInt(initialStockInput || '0', 10));
+      const initialQty =
+        normalizedSubItems.length > 0 ? 0 : Math.max(0, parseInt(initialStockInput || '0', 10));
       await db.transaction('rw', [db.products, db.stock_movements, db.outbox], async () => {
         await db.products.put(newProduct);
         await enqueueOutbox(
@@ -308,25 +447,46 @@ export function ProductsPage() {
 
   const handleExportCsv = async () => {
     const all = await db.products.where('store_id').equals(storeId).toArray();
-    const stockMap = await getStockMapForProductIds(
+    const mapById = new Map<string, Product>(all.map((p) => [p.id, p]));
+    const rawStockMap = await getStockMapForProductIds(
       storeId,
       all.map((p) => p.id),
     );
     downloadCsvFile(
       `products-${new Date().toISOString().slice(0, 10)}.csv`,
-      ['الاسم', 'التصنيف', 'الباركود', 'التكلفة', 'سعر البيع', 'سعر الجملة', 'الرصيد', 'الصلاحية'],
-      all.map((p) => [
-        p.name,
-        p.category,
-        p.barcode,
-        formatMoney(p.cost_piasters, settings.currencyCode),
-        formatMoney(p.price_piasters, settings.currencyCode),
-        p.wholesale_price_piasters
-          ? formatMoney(p.wholesale_price_piasters, settings.currencyCode)
-          : '',
-        stockMap[p.id] ?? 0,
-        p.nearest_expiry_date ?? p.expiry_date ?? '',
-      ]),
+      [
+        'الاسم',
+        'التصنيف',
+        'الباركود',
+        'النوع',
+        'التكلفة',
+        'سعر البيع',
+        'سعر الجملة',
+        'الرصيد المتاح',
+        'الصلاحية',
+      ],
+      all.map((p) => {
+        const subs = normalizeSubItems(p.sub_items);
+        const effectiveStock =
+          subs.length > 0
+            ? getEffectiveAvailableStock(p, rawStockMap, mapById)
+            : (rawStockMap[p.id] ?? 0);
+        const unitCost = p.cost_piasters > 0 ? p.cost_piasters : getSubItemCostPiasters(p, mapById);
+
+        return [
+          p.name,
+          p.category,
+          p.barcode,
+          subs.length > 0 ? `مركّب (${subs.length})` : 'عادي',
+          formatMoney(unitCost, settings.currencyCode),
+          formatMoney(p.price_piasters, settings.currencyCode),
+          p.wholesale_price_piasters
+            ? formatMoney(p.wholesale_price_piasters, settings.currencyCode)
+            : '',
+          effectiveStock,
+          p.nearest_expiry_date ?? p.expiry_date ?? '',
+        ];
+      }),
     );
   };
 
@@ -408,6 +568,9 @@ export function ProductsPage() {
                 paginatedProducts.items.map((p) => {
                   const stock = pageStockMap[p.id] ?? 0;
                   const active = p.is_active !== false;
+                  const subs = normalizeSubItems(p.sub_items);
+                  const displayCost =
+                    p.cost_piasters > 0 ? p.cost_piasters : getSubItemCostPiasters(p, productsById);
                   const productExpiry = p.nearest_expiry_date ?? p.expiry_date;
                   const isExpired = Boolean(productExpiry) && productExpiry! < todayIso;
                   const isExpiringSoon =
@@ -421,12 +584,20 @@ export function ProductsPage() {
                     >
                       <td className="p-3 min-w-44">
                         <p className="font-bold text-slate-800">{p.name}</p>
-                        {p.pack_name && p.pack_size && (
-                          <span className="inline-flex items-center gap-1 mt-0.5 text-[0.65rem] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">
-                            <Layers className="w-3 h-3" />
-                            {p.pack_name} = {p.pack_size} قطعة
-                          </span>
-                        )}
+                        <div className="flex flex-wrap items-center gap-1 mt-0.5">
+                          {p.pack_name && p.pack_size && (
+                            <span className="inline-flex items-center gap-1 text-[0.65rem] px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-bold">
+                              <Layers className="w-3 h-3" />
+                              {p.pack_name} = {p.pack_size} قطعة
+                            </span>
+                          )}
+                          {subs.length > 0 && (
+                            <span className="inline-flex items-center gap-1 text-[0.65rem] px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 font-bold">
+                              <Boxes className="w-3 h-3" />
+                              مركّب ({subs.length} مكونات)
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-3 whitespace-nowrap">
                         <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-600">
@@ -442,8 +613,7 @@ export function ProductsPage() {
                         )}
                       </td>
                       <td className="p-3 text-slate-600 whitespace-nowrap">
-                        {formatMoney(p.cost_piasters, settings.currencyCode)}{' '}
-                        {settings.currencyLabel}
+                        {formatMoney(displayCost, settings.currencyCode)} {settings.currencyLabel}
                       </td>
                       <td className="p-3 whitespace-nowrap">
                         <div className="font-extrabold text-emerald-700">
@@ -532,7 +702,7 @@ export function ProductsPage() {
 
       {modalOpen && (
         <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 z-50">
-          <div className="bg-white rounded-2xl max-w-xl w-full p-4 sm:p-5 shadow-xl space-y-4 max-h-[92dvh] overflow-y-auto custom-scrollbar">
+          <div className="bg-white rounded-2xl max-w-2xl w-full p-4 sm:p-5 shadow-xl space-y-4 max-h-[92dvh] overflow-y-auto custom-scrollbar">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="font-extrabold text-slate-800 text-sm sm:text-base">
                 {editingProduct ? 'تعديل بيانات الصنف والوحدات' : 'إضافة صنف جديد'}
@@ -649,7 +819,7 @@ export function ProductsPage() {
                     className="w-full p-2.5 rounded-xl border border-slate-300"
                   />
                 </div>
-                {!editingProduct && (
+                {!editingProduct && subItems.length === 0 && (
                   <div>
                     <label className="block font-bold text-slate-600 mb-1">الرصيد الافتتاحي</label>
                     <input
@@ -659,6 +829,127 @@ export function ProductsPage() {
                       onChange={(e) => setInitialStockInput(e.target.value)}
                       className="w-full p-2.5 rounded-xl border border-slate-300"
                     />
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-xl bg-purple-50/70 border border-purple-200 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-bold text-purple-950 flex items-center gap-1.5">
+                    <Boxes className="w-4 h-4 text-purple-700" />
+                    المكونات الفرعية / الصنف المركّب (اختياري — يُخصم تلقائياً عند البيع)
+                  </p>
+                  {subItems.length > 0 && calculatedSubCostPiasters > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCostInput(formatEditableInput(calculatedSubCostPiasters))}
+                      className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-bold text-[0.7rem]"
+                    >
+                      اعتماد تكلفة المكونات (
+                      {formatMoney(calculatedSubCostPiasters, settings.currencyCode)}{' '}
+                      {settings.currencyLabel})
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <select
+                    value={selectedSubProductId}
+                    onChange={(e) => setSelectedSubProductId(e.target.value)}
+                    className="sm:col-span-5 p-2 rounded-lg border border-purple-300 bg-white"
+                  >
+                    <option value="">-- اختر مكون فرعي من الأصناف --</option>
+                    {availableSubProducts.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({formatMoney(p.cost_piasters, settings.currencyCode)})
+                      </option>
+                    ))}
+                  </select>
+
+                  <input
+                    type="number"
+                    step="any"
+                    min="0.001"
+                    placeholder="الكمية"
+                    value={subQtyInput}
+                    onChange={(e) => setSubQtyInput(e.target.value)}
+                    className="sm:col-span-2 p-2 rounded-lg border border-purple-300 bg-white text-center font-bold"
+                  />
+
+                  <select
+                    value={subDeductMode}
+                    onChange={(e) => setSubDeductMode(e.target.value as SubItemDeductMode)}
+                    className="sm:col-span-3 p-2 rounded-lg border border-purple-300 bg-white"
+                  >
+                    <option value="per_unit">لكل قطعة مباعة</option>
+                    <option value="per_line">مرة لكل سطر فاتورة</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={handleAddSubItem}
+                    disabled={!selectedSubProductId}
+                    className="sm:col-span-2 py-2 px-3 rounded-lg bg-purple-700 hover:bg-purple-800 disabled:opacity-40 text-white font-bold flex items-center justify-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    إضافة
+                  </button>
+                </div>
+
+                <label className="inline-flex items-center gap-1.5 text-[0.7rem] font-bold text-purple-900 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={subRestoreOnReturn}
+                    onChange={(e) => setSubRestoreOnReturn(e.target.checked)}
+                    className="rounded border-purple-300 text-purple-600"
+                  />
+                  استرداد الكمية للمخزون تلقائياً عند تسجيل مرتجع سليم
+                </label>
+
+                {subItems.length > 0 && (
+                  <div className="divide-y divide-purple-200/70 bg-white rounded-xl border border-purple-200">
+                    {subItems.map((rule) => {
+                      const child = productsById.get(rule.sub_product_id);
+                      const lineCost = child
+                        ? Math.round(child.cost_piasters * rule.qty_per_unit)
+                        : 0;
+                      return (
+                        <div
+                          key={`${rule.sub_product_id}:${rule.deduct_mode}`}
+                          className="p-2 flex items-center justify-between gap-2 text-[0.72rem]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="font-bold text-slate-800">
+                              {child?.name ?? 'صنف محذوف'}
+                            </span>
+                            <span className="text-slate-500 mr-2">
+                              × {rule.qty_per_unit} (
+                              {rule.deduct_mode === 'per_line' ? 'مرة لكل سطر' : 'لكل قطعة'})
+                            </span>
+                            {rule.restore_on_return === false && (
+                              <span className="mr-2 px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-bold">
+                                لا يُرد
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-bold text-purple-700">
+                              {formatMoney(lineCost, settings.currencyCode)}{' '}
+                              {settings.currencyLabel}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRemoveSubItem(rule.sub_product_id, rule.deduct_mode)
+                              }
+                              className="text-rose-500 hover:text-rose-700 p-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

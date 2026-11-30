@@ -67,9 +67,14 @@ CREATE TABLE IF NOT EXISTS public.products (
   min_stock INTEGER NOT NULL DEFAULT 5,
   is_active BOOLEAN NOT NULL DEFAULT true,
   vat_percent NUMERIC(5,2) NULL,
+  sub_items JSONB NOT NULL DEFAULT '[]'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   synced_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
+
+ALTER TABLE public.products
+  ADD COLUMN IF NOT EXISTS sub_items JSONB NOT NULL DEFAULT '[]'::jsonb;
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_products_store_barcode ON public.products(store_id, barcode);
 
 CREATE TABLE IF NOT EXISTS public.customers (
@@ -242,13 +247,41 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
 );
 
 -- ----------------------------------------------------------------------------
--- 4. فهارس السحب + trigger الـ synced_at
+-- 4. فهارس السحب + trigger الـ synced_at وتكلفة بنود البيع
 -- ----------------------------------------------------------------------------
 DO $$ DECLARE t TEXT; BEGIN FOREACH t IN ARRAY ARRAY[ 'products','customers','suppliers','shifts','sales','sale_items', 'sale_returns','payments','stock_movements','customer_ledger', 'purchase_invoices','supplier_ledger','shift_expenses','audit_logs' ] LOOP EXECUTE format('CREATE INDEX IF NOT EXISTS idx_\%I_store_synced ON public.\%I(store_id, synced_at, id)', t, t); EXECUTE format('DROP TRIGGER IF EXISTS trg_\%I_synced_at ON public.\%I', t, t); EXECUTE format('CREATE TRIGGER trg_\%I_synced_at BEFORE INSERT OR UPDATE ON public.\%I FOR EACH ROW EXECUTE FUNCTION public.set_server_synced_at()', t, t); END LOOP; END $$;
 
 CREATE OR REPLACE FUNCTION public.set_sale_item_cost()
 RETURNS TRIGGER LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
-AS $$ BEGIN SELECT p.cost_piasters INTO NEW.cost_piasters FROM public.products p WHERE p.id = NEW.product_id AND p.store_id = NEW.store_id; IF NEW.cost_piasters IS NULL THEN NEW.cost_piasters := 0; END IF; RETURN NEW; END $$;
+AS $$
+DECLARE
+  v_cost BIGINT;
+  v_sub_items JSONB;
+  v_sub_cost BIGINT;
+BEGIN
+  SELECT p.cost_piasters, p.sub_items
+  INTO v_cost, v_sub_items
+  FROM public.products p
+  WHERE p.id = NEW.product_id AND p.store_id = NEW.store_id;
+
+  IF COALESCE(v_cost, 0) > 0 THEN
+    NEW.cost_piasters := v_cost;
+  ELSIF v_sub_items IS NOT NULL AND jsonb_typeof(v_sub_items) = 'array' AND jsonb_array_length(v_sub_items) > 0 THEN
+    SELECT COALESCE(SUM(ROUND(cp.cost_piasters * COALESCE((elem->>'qty_per_unit')::numeric, 0))), 0)::bigint
+    INTO v_sub_cost
+    FROM jsonb_array_elements(v_sub_items) AS elem
+    JOIN public.products cp
+      ON cp.id = (elem->>'sub_product_id')::uuid
+     AND cp.store_id = NEW.store_id;
+
+    NEW.cost_piasters := COALESCE(v_sub_cost, 0);
+  ELSE
+    NEW.cost_piasters := 0;
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
 
 DROP TRIGGER IF EXISTS trg_sale_items_cost ON public.sale_items;
 CREATE TRIGGER trg_sale_items_cost BEFORE INSERT ON public.sale_items
@@ -388,7 +421,7 @@ GRANT SELECT (
   wholesale_price_piasters, wholesale_min_qty, unit_name,
   pack_name, pack_barcode, pack_size, pack_price_piasters,
   expiry_date, nearest_expiry_date, min_stock, is_active,
-  vat_percent, updated_at, synced_at
+  vat_percent, sub_items, updated_at, synced_at
 ) ON public.products TO authenticated;
 GRANT DELETE ON public.products TO authenticated;
 
@@ -402,7 +435,77 @@ AS $$ SELECT * FROM public.products WHERE store_id = p_store_id AND public.has_s
 CREATE OR REPLACE FUNCTION public.upsert_products(p_rows JSONB)
 RETURNS INTEGER
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public
-AS $$ DECLARE r JSONB; n INTEGER := 0; sid UUID; BEGIN FOR r IN SELECT * FROM jsonb_array_elements(p_rows) LOOP sid := (r->>'store_id')::uuid; IF NOT public.has_store_role(sid, ARRAY['owner','manager']) THEN RAISE EXCEPTION 'not allowed' USING ERRCODE = '42501'; END IF; INSERT INTO public.products AS p ( id, store_id, name, category, barcode, cost_piasters, price_piasters, wholesale_price_piasters, wholesale_min_qty, unit_name, pack_name, pack_barcode, pack_size, pack_price_piasters, expiry_date, nearest_expiry_date, min_stock, is_active, vat_percent, updated_at ) VALUES ( (r->>'id')::uuid, sid, r->>'name', COALESCE(r->>'category','عام'), r->>'barcode', COALESCE((r->>'cost_piasters')::bigint,0), COALESCE((r->>'price_piasters')::bigint,0), (r->>'wholesale_price_piasters')::bigint, (r->>'wholesale_min_qty')::int, r->>'unit_name', r->>'pack_name', r->>'pack_barcode', (r->>'pack_size')::int, (r->>'pack_price_piasters')::bigint, r->>'expiry_date', r->>'nearest_expiry_date', COALESCE((r->>'min_stock')::int,5), COALESCE((r->>'is_active')::boolean,true), (r->>'vat_percent')::numeric, COALESCE((r->>'updated_at')::timestamptz, now()) ) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, category = EXCLUDED.category, barcode = EXCLUDED.barcode, cost_piasters = EXCLUDED.cost_piasters, price_piasters = EXCLUDED.price_piasters, wholesale_price_piasters = EXCLUDED.wholesale_price_piasters, wholesale_min_qty = EXCLUDED.wholesale_min_qty, unit_name = EXCLUDED.unit_name, pack_name = EXCLUDED.pack_name, pack_barcode = EXCLUDED.pack_barcode, pack_size = EXCLUDED.pack_size, pack_price_piasters = EXCLUDED.pack_price_piasters, expiry_date = EXCLUDED.expiry_date, nearest_expiry_date = EXCLUDED.nearest_expiry_date, min_stock = EXCLUDED.min_stock, is_active = EXCLUDED.is_active, vat_percent = EXCLUDED.vat_percent, updated_at = EXCLUDED.updated_at WHERE p.store_id = EXCLUDED.store_id; n := n + 1; END LOOP; RETURN n; END $$;
+AS $$
+DECLARE
+  r JSONB;
+  n INTEGER := 0;
+  sid UUID;
+BEGIN
+  FOR r IN SELECT * FROM jsonb_array_elements(p_rows) LOOP
+    sid := (r->>'store_id')::uuid;
+    IF NOT public.has_store_role(sid, ARRAY['owner','manager']) THEN
+      RAISE EXCEPTION 'not allowed' USING ERRCODE = '42501';
+    END IF;
+
+    INSERT INTO public.products AS p (
+      id, store_id, name, category, barcode, cost_piasters, price_piasters,
+      wholesale_price_piasters, wholesale_min_qty, unit_name,
+      pack_name, pack_barcode, pack_size, pack_price_piasters,
+      expiry_date, nearest_expiry_date, min_stock, is_active,
+      vat_percent, sub_items, updated_at
+    ) VALUES (
+      (r->>'id')::uuid,
+      sid,
+      r->>'name',
+      COALESCE(r->>'category', 'عام'),
+      r->>'barcode',
+      COALESCE((r->>'cost_piasters')::bigint, 0),
+      COALESCE((r->>'price_piasters')::bigint, 0),
+      (r->>'wholesale_price_piasters')::bigint,
+      (r->>'wholesale_min_qty')::int,
+      r->>'unit_name',
+      r->>'pack_name',
+      r->>'pack_barcode',
+      (r->>'pack_size')::int,
+      (r->>'pack_price_piasters')::bigint,
+      r->>'expiry_date',
+      r->>'nearest_expiry_date',
+      COALESCE((r->>'min_stock')::int, 5),
+      COALESCE((r->>'is_active')::boolean, true),
+      (r->>'vat_percent')::numeric,
+      CASE
+        WHEN jsonb_typeof(r->'sub_items') = 'array' THEN r->'sub_items'
+        ELSE '[]'::jsonb
+      END,
+      COALESCE((r->>'updated_at')::timestamptz, now())
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      name = EXCLUDED.name,
+      category = EXCLUDED.category,
+      barcode = EXCLUDED.barcode,
+      cost_piasters = EXCLUDED.cost_piasters,
+      price_piasters = EXCLUDED.price_piasters,
+      wholesale_price_piasters = EXCLUDED.wholesale_price_piasters,
+      wholesale_min_qty = EXCLUDED.wholesale_min_qty,
+      unit_name = EXCLUDED.unit_name,
+      pack_name = EXCLUDED.pack_name,
+      pack_barcode = EXCLUDED.pack_barcode,
+      pack_size = EXCLUDED.pack_size,
+      pack_price_piasters = EXCLUDED.pack_price_piasters,
+      expiry_date = EXCLUDED.expiry_date,
+      nearest_expiry_date = EXCLUDED.nearest_expiry_date,
+      min_stock = EXCLUDED.min_stock,
+      is_active = EXCLUDED.is_active,
+      vat_percent = EXCLUDED.vat_percent,
+      sub_items = EXCLUDED.sub_items,
+      updated_at = EXCLUDED.updated_at
+    WHERE p.store_id = EXCLUDED.store_id;
+
+    n := n + 1;
+  END LOOP;
+  RETURN n;
+END;
+$$;
 
 -- مزامنة إعدادات المتجر ورمز PIN سحابياً للمدير والمالك
 CREATE OR REPLACE FUNCTION public.update_store_settings(p_store_id UUID, p_settings JSONB)

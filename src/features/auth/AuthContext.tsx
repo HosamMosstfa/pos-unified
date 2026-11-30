@@ -19,6 +19,14 @@ interface CachedUserMemberships {
   memberships: StoreMembership[];
 }
 
+function hasRecoveryUrlParam(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.hash.includes('type=recovery') ||
+    window.location.search.includes('type=recovery')
+  );
+}
+
 function readCachedMemberships(userId: string): StoreMembership[] | null {
   try {
     const raw = localStorage.getItem(MEMBERSHIP_CACHE_KEY);
@@ -69,6 +77,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [membershipLoaded, setMembershipLoaded] = useState(!isSupabaseConfigured);
   const [hasNoStore, setHasNoStore] = useState(false);
   const [isLoading, setIsLoading] = useState(isSupabaseConfigured);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState<boolean>(() =>
+    hasRecoveryUrlParam(),
+  );
+
+  const clearPasswordRecovery = useCallback(() => {
+    setIsPasswordRecovery(false);
+    if (hasRecoveryUrlParam()) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+    }
+  }, []);
 
   const selectActiveMembership = useCallback((list: StoreMembership[], preferredId?: string) => {
     if (list.length === 0) return;
@@ -155,11 +173,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     });
 
     const { data: listener } = client.auth.onAuthStateChange((event, session) => {
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+      }
+
       if (session?.user) {
-        if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
+        if (event === 'SIGNED_IN' || event === 'USER_UPDATED' || event === 'PASSWORD_RECOVERY') {
           void loadMemberships(session.user.id, session.user.email);
         }
       } else {
+        setIsPasswordRecovery(false);
         setUserId(null);
         setUserEmail(null);
         setStoreId('');
@@ -206,6 +229,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await supabase.auth.signOut();
     }
     clearCachedMemberships();
+    setIsPasswordRecovery(false);
     setUserEmail(null);
   };
 
@@ -221,12 +245,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     memberships,
     isAuthenticated,
     isLoading,
+    isPasswordRecovery,
     requiresLogin: isSupabaseConfigured && !isLoading && (!isAuthenticated || !membershipLoaded),
     hasNoStore,
     canSwitchRole: !isSupabaseConfigured,
     setRole,
     switchStore,
     refreshMemberships,
+    clearPasswordRecovery,
     signInWithSupabase,
     signOut,
   };

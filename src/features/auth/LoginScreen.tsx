@@ -25,9 +25,9 @@ function hasRecoveryUrlParam(): boolean {
 }
 
 export function LoginScreen() {
-  const { signInWithSupabase } = useAuth();
+  const { signInWithSupabase, isPasswordRecovery, clearPasswordRecovery } = useAuth();
   const [mode, setMode] = useState<AuthViewMode>(() =>
-    hasRecoveryUrlParam() ? 'recovery' : 'signin',
+    isPasswordRecovery || hasRecoveryUrlParam() ? 'recovery' : 'signin',
   );
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -53,7 +53,12 @@ export function LoginScreen() {
     };
   }, []);
 
+  const activeMode: AuthViewMode = isPasswordRecovery ? 'recovery' : mode;
+
   const switchMode = (nextMode: AuthViewMode) => {
+    if (activeMode === 'recovery' && nextMode !== 'recovery') {
+      clearPasswordRecovery();
+    }
     setMode(nextMode);
     setError(null);
     setInfo(null);
@@ -71,7 +76,7 @@ export function LoginScreen() {
       return;
     }
 
-    if (mode === 'forgot') {
+    if (activeMode === 'forgot') {
       const cleanEmail = email.trim().toLowerCase();
       if (!cleanEmail) {
         setError('يرجى إدخال بريد إلكتروني صحيح.');
@@ -94,7 +99,7 @@ export function LoginScreen() {
       return;
     }
 
-    if (mode === 'recovery') {
+    if (activeMode === 'recovery') {
       if (password.length < 6) {
         setError('يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.');
         return;
@@ -113,14 +118,11 @@ export function LoginScreen() {
         return;
       }
 
-      if (hasRecoveryUrlParam()) {
-        window.history.replaceState({}, document.title, window.location.pathname);
-      }
-
       setPassword('');
       setConfirmPassword('');
-      setInfo('تم تحديث كلمة المرور بنجاح. يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.');
+      setInfo('تم تحديث كلمة المرور بنجاح.');
       setMode('signin');
+      clearPasswordRecovery();
       return;
     }
 
@@ -130,14 +132,14 @@ export function LoginScreen() {
       return;
     }
 
-    if (mode === 'signup' && password.length < 6) {
+    if (activeMode === 'signup' && password.length < 6) {
       setError('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
       return;
     }
 
     setBusy(true);
 
-    if (mode === 'signin') {
+    if (activeMode === 'signin') {
       const res = await signInWithSupabase(cleanEmail, password);
       setBusy(false);
       if (res.error) {
@@ -195,14 +197,14 @@ export function LoginScreen() {
         </div>
 
         <div className="p-6 space-y-5">
-          {(mode === 'signin' || mode === 'signup') && (
+          {(activeMode === 'signin' || activeMode === 'signup') && (
             <>
               <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl bg-slate-100 border border-slate-200/70">
                 <button
                   type="button"
                   onClick={() => switchMode('signin')}
                   className={`py-2.5 rounded-xl text-xs font-extrabold transition ${
-                    mode === 'signin'
+                    activeMode === 'signin'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
@@ -213,7 +215,7 @@ export function LoginScreen() {
                   type="button"
                   onClick={() => switchMode('signup')}
                   className={`py-2.5 rounded-xl text-xs font-extrabold transition ${
-                    mode === 'signup'
+                    activeMode === 'signup'
                       ? 'bg-white text-slate-900 shadow-xs'
                       : 'text-slate-500 hover:text-slate-800'
                   }`}
@@ -223,7 +225,7 @@ export function LoginScreen() {
               </div>
 
               <div className="rounded-2xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
-                {mode === 'signin' ? (
+                {activeMode === 'signin' ? (
                   <span>
                     سجّل الدخول بحسابك للوصول إلى المتجر المرتبط بصلاحياتك (مالك، مدير، أو كاشير).
                   </span>
@@ -237,7 +239,7 @@ export function LoginScreen() {
             </>
           )}
 
-          {mode === 'forgot' && (
+          {activeMode === 'forgot' && (
             <div className="space-y-2">
               <button
                 type="button"
@@ -253,14 +255,14 @@ export function LoginScreen() {
             </div>
           )}
 
-          {mode === 'recovery' && (
+          {activeMode === 'recovery' && (
             <div className="rounded-2xl bg-emerald-50/80 border border-emerald-200/80 px-3.5 py-2.5 text-xs text-emerald-900 leading-relaxed">
               أدخل كلمة المرور الجديدة لحسابك ثم احفظ التغيير لتسجيل الدخول.
             </div>
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {(mode === 'signin' || mode === 'signup' || mode === 'forgot') && (
+            {(activeMode === 'signin' || activeMode === 'signup' || activeMode === 'forgot') && (
               <div className="space-y-1.5">
                 <label htmlFor="auth-email" className="block text-xs font-bold text-slate-700">
                   البريد الإلكتروني
@@ -279,13 +281,13 @@ export function LoginScreen() {
               </div>
             )}
 
-            {(mode === 'signin' || mode === 'signup' || mode === 'recovery') && (
+            {(activeMode === 'signin' || activeMode === 'signup' || activeMode === 'recovery') && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="auth-password" className="block text-xs font-bold text-slate-700">
-                    {mode === 'recovery' ? 'كلمة المرور الجديدة' : 'كلمة المرور'}
+                    {activeMode === 'recovery' ? 'كلمة المرور الجديدة' : 'كلمة المرور'}
                   </label>
-                  {mode === 'signin' && (
+                  {activeMode === 'signin' && (
                     <button
                       type="button"
                       onClick={() => switchMode('forgot')}
@@ -300,12 +302,12 @@ export function LoginScreen() {
                     id="auth-password"
                     type={showPassword ? 'text' : 'password'}
                     required
-                    minLength={mode === 'signup' || mode === 'recovery' ? 6 : 1}
-                    autoComplete={mode === 'signin' ? 'current-password' : 'new-password'}
+                    minLength={activeMode === 'signup' || activeMode === 'recovery' ? 6 : 1}
+                    autoComplete={activeMode === 'signin' ? 'current-password' : 'new-password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     placeholder={
-                      mode === 'signup' || mode === 'recovery'
+                      activeMode === 'signup' || activeMode === 'recovery'
                         ? '6 أحرف أو أكثر'
                         : 'أدخل كلمة المرور'
                     }
@@ -324,7 +326,7 @@ export function LoginScreen() {
               </div>
             )}
 
-            {mode === 'recovery' && (
+            {activeMode === 'recovery' && (
               <div className="space-y-1.5">
                 <label
                   htmlFor="auth-confirm-password"
@@ -370,25 +372,25 @@ export function LoginScreen() {
               disabled={busy}
               className="w-full px-4 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm shadow-emerald-600/20 disabled:opacity-60 transition cursor-pointer"
             >
-              {mode === 'signin' && (
+              {activeMode === 'signin' && (
                 <>
                   <LogIn className="w-4 h-4" />
                   {busy ? 'جاري التحقق والدخول...' : 'دخول إلى النظام'}
                 </>
               )}
-              {mode === 'signup' && (
+              {activeMode === 'signup' && (
                 <>
                   <UserPlus className="w-4 h-4" />
                   {busy ? 'جاري إنشاء الحساب...' : 'إنشاء حساب وبدء التجهيز'}
                 </>
               )}
-              {mode === 'forgot' && (
+              {activeMode === 'forgot' && (
                 <>
                   <Mail className="w-4 h-4" />
                   {busy ? 'جاري إرسال الرابط...' : 'إرسال رابط الاستعادة'}
                 </>
               )}
-              {mode === 'recovery' && (
+              {activeMode === 'recovery' && (
                 <>
                   <KeyRound className="w-4 h-4" />
                   {busy ? 'جاري حفظ كلمة المرور...' : 'حفظ كلمة المرور الجديدة'}
@@ -396,7 +398,7 @@ export function LoginScreen() {
               )}
             </button>
 
-            {mode === 'recovery' && (
+            {activeMode === 'recovery' && (
               <button
                 type="button"
                 onClick={() => switchMode('signin')}
